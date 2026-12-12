@@ -81,6 +81,9 @@ func (m *Manager) port(w http.ResponseWriter, r *http.Request, t Tenant) error {
 			reply(w, http.StatusBadGateway, map[string]string{"error": "service_unavailable"})
 		},
 	}
+	// A streaming service may reply before the upload finishes. Prevent the
+	// HTTP/1 server from draining the request body out from under the proxy.
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	proxy.ServeHTTP(w, r.WithContext(ctx))
 	return nil
 }

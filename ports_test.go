@@ -31,7 +31,9 @@ func TestServicePort(t *testing.T) {
 			t.Error("incorrect upstream headers")
 		}
 		w.Header().Set("Set-Cookie", "example=1")
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		io.WriteString(w, r.RequestURI+"\n")
+		_ = http.NewResponseController(w).Flush()
 		io.Copy(w, r.Body)
 	})
 	upstream := httptest.NewServer(service)
@@ -78,7 +80,14 @@ func TestServicePort(t *testing.T) {
 	body := strings.Repeat("x", 100<<10)
 	check := func(endpoint, auth string, want int) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
+		var payload io.Reader = strings.NewReader(body)
+		var upload *io.PipeWriter
+		if want == 200 && endpoint == url {
+			// Hold the request open until the client sees the response headers.
+			payload, upload = io.Pipe()
+			defer upload.Close()
+		}
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,6 +104,9 @@ func TestServicePort(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer res.Body.Close()
+		if upload != nil {
+			go func() { _, _ = io.WriteString(upload, body); upload.Close() }()
+		}
 		data, err := io.ReadAll(res.Body)
 		if err != nil || res.StatusCode != want || res.Header.Get("Set-Cookie") != "" {
 			t.Fatal(res.Status, err)
