@@ -309,7 +309,7 @@ components:
         health: {$ref: '#/components/schemas/Health'}
         workspace_id: {type: string, pattern: '^[0-9a-f]{32}$', description: 保留工作区的唯一标识，重新挂载时保持不变}
         state: {enum: [Provisioning, Ready, Unavailable, Terminating, Terminated]}
-        reason: {type: string, description: service_failed 表示常驻服务重试耗尽，workspace_missing 表示已有工作区的存储缺失或不匹配}
+        reason: {type: string, description: service_unhealthy 表示常驻服务异常，租约有效且 Runner 可达时仍可查询、取消已有执行或续读事件。service_failed 表示常驻服务重试耗尽，workspace_missing 表示已有工作区的存储缺失或不匹配}
         version: {type: integer}
         created_at: {type: integer, format: int64}
         expires_at: {type: integer, format: int64}

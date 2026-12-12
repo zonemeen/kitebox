@@ -62,6 +62,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'ok')
 http.server.HTTPServer(('127.0.0.1',4500), Handler).serve_forever()`}}}
 	tenant.Profiles["app"] = app
+	broken := custom
+	broken.Services = []kitebox.Service{{Name: "init", Port: 4500, Argv: []string{"sh", "-c", "echo data > marker; exit 1"}}}
+	tenant.Profiles["broken"] = broken
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	var server *httptest.Server
 	var shutdown func()
@@ -177,7 +180,8 @@ http.server.HTTPServer(('127.0.0.1',4500), Handler).serve_forever()`}}}
 	if data := call("GET", path+"/files?path=count", "", nil, 200); string(data) != "x" {
 		t.Fatal("command ran twice")
 	}
-	if err := json.Unmarshal(call("POST", exec, "stop", []byte(`{"argv":["sleep","30"],"timeout_seconds":35}`), 202), &x); err != nil {
+	sleep := []byte(`{"argv":["sleep","30"],"timeout_seconds":35}`)
+	if err := json.Unmarshal(call("POST", exec, "stop", sleep, 202), &x); err != nil {
 		t.Fatal(err)
 	}
 	quiet, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -214,16 +218,25 @@ http.server.HTTPServer(('127.0.0.1',4500), Handler).serve_forever()`}}}
 	call("DELETE", path+"/files?path=sub/data", "", nil, 204)
 	call("DELETE", path, "", nil, 202)
 	wait(path, kitebox.Terminated)
-	// Remove only the disposable test volume, leaving its database record intact.
-	if err := rt.Release(t.Context(), workspaceID); err != nil {
-		t.Fatal(err)
+	checkLoss := func(volume string) {
+		t.Helper()
+		// Remove only the disposable test volume, leaving its database record intact.
+		if err := rt.Release(t.Context(), volume); err != nil {
+			t.Fatal(err)
+		}
+		if lost := wait(create("lost-"+volume, spec), kitebox.Terminated); lost.Reason != "workspace_missing" || lost.WorkspaceID != volume {
+			t.Fatal("unexpected outcome after volume loss", lost)
+		}
+		for range 2 {
+			call("DELETE", "workspaces/saved", volume, nil, 204)
+		}
 	}
-	if lost := wait(create("lost", spec), kitebox.Terminated); lost.Reason != "workspace_missing" {
-		t.Fatal("unexpected outcome after volume loss", lost)
+	checkLoss(workspaceID)
+	first := wait(create("broken", `{"profile":"broken","workspace":"saved","ttl_seconds":60}`), kitebox.Terminated)
+	if first.Reason != "service_failed" {
+		t.Fatal("expected failure before readiness", first)
 	}
-	for range 2 {
-		call("DELETE", "workspaces/saved", workspaceID, nil, 204)
-	}
+	checkLoss(first.WorkspaceID)
 	path = create("replacement", spec)
 	replacement := wait(path, kitebox.Ready).WorkspaceID
 	call("PUT", path+"/files?path=marker", "", []byte("new"), 204)
@@ -254,11 +267,28 @@ http.server.HTTPServer(('127.0.0.1',4500), Handler).serve_forever()`}}}
 	if got := string(call("GET", service+"/files?path=boots", "", nil, 200)); got != "x" {
 		t.Fatal("controller replayed service", got)
 	}
+	// Leave a result unread through automatic expiry, shorter than a normal probe interval.
+	short := create("short", `{"profile":"python","ttl_seconds":7}`)
+	wait(short, kitebox.Ready)
+	if err := json.Unmarshal(call("POST", short+"/executions", "unread", unread, 202), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(call("POST", service+"/executions", "stop", sleep, 202), &x); err != nil {
+		t.Fatal(err)
+	}
 	for attempt := 0; attempt <= 1; attempt++ {
 		call("PUT", service+"/files?path=hang", "", []byte("1"), 204)
 		wait(service, kitebox.Unavailable)
 		call("GET", service+"/ports/4500/", "", nil, 409)
 		if attempt == 0 {
+			call("POST", service+"/executions", "blocked", cmd, 409)
+			call("PUT", service+"/files?path=blocked", "", []byte("1"), 409)
+			run := service + "/executions/" + x.ID
+			call("GET", run, "", nil, 200)
+			call("DELETE", run, "", nil, 200)
+			if !bytes.Contains(call("GET", run+"/events", "", nil, 200), []byte("canceled")) {
+				t.Fatal("could not cancel while service was unhealthy")
+			}
 			recovered := wait(service, kitebox.Ready)
 			if recovered.Health.Services[0].GetRestarts() != 1 || recovered.Health.Services[0].Reason != "" || string(call("GET", service+"/files?path=boots", "", nil, 200)) != "xx" {
 				t.Fatal("restart", recovered.Health)
@@ -271,6 +301,13 @@ http.server.HTTPServer(('127.0.0.1',4500), Handler).serve_forever()`}}}
 		t.Fatal("restart budget", failed)
 	}
 	t.Log("restart budget exhausted", failed.Health)
+	if wait(short, kitebox.Terminated).Reason != "expired" {
+		t.Fatal("expected automatic expiry")
+	}
+	var result kitebox.Execution
+	if err := json.Unmarshal(call("GET", short+"/executions/"+saved.ID, "", nil, 200), &result); err != nil || result.State != "exited" || result.ExitCode == nil || *result.ExitCode != 7 {
+		t.Fatal("lost result at expiry", result, err)
+	}
 	ephemeral := create("expire", `{"profile":"custom","ttl_seconds":7}`)
 	original := wait(ephemeral, kitebox.Ready)
 	verify := []byte(`{"argv":["python","-c","import os,tempfile; assert (os.getcwd(),os.getuid(),os.getgid(),tempfile.gettempdir()) == ('/project',1101,1202,'/scratch'); open('custom','w').write(os.environ['HOME'])"],"timeout_seconds":3}`)

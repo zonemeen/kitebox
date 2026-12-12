@@ -244,7 +244,7 @@ func (m *Manager) step(ctx context.Context, id string) error {
 			state = Terminated
 		}
 	} else {
-		if (state == Provisioning || state == Unavailable) && reason != "service_starting" && reason != "service_unhealthy" {
+		if (state == Provisioning || state == Unavailable) && reason != "service_starting" && reason != serviceUnhealthy {
 			if b.instance.Volume != "" && b.instance.UID == "" {
 				err = m.db.QueryRowContext(ctx, "SELECT NOT initialized FROM workspaces WHERE volume=$1 AND owner=$2", b.instance.Volume, id).Scan(&b.instance.CreateVolume)
 				if err != nil {
@@ -257,6 +257,7 @@ func (m *Manager) step(ctx context.Context, id string) error {
 				b.instance.UID = uid
 			}
 		}
+		const finalSeconds = 2
 		var resp *wire.CheckResult
 		if err == nil {
 			resp, err = m.check(ctx, b.instance)
@@ -265,9 +266,12 @@ func (m *Manager) step(ctx context.Context, id string) error {
 		case err == nil:
 			last := b.Health.GetCheckedAt()
 			state, reason, delay = b.observe(resp.Health)
-			// A faster service probe must not poll every execution every second.
-			if state == Ready && (b.State != Ready || resp.Health == nil || last/10 != b.Health.CheckedAt/10) {
-				m.collect(ctx, b.instance)
+			// Keep the normal ten-second cadence except just before the Runner exits.
+			regular := state != b.State || resp.Health == nil || last/10 != b.Health.GetCheckedAt()/10
+			if canManageRuns(state, reason) && (regular || b.Expires-time.Now().Unix() <= finalSeconds) {
+				read, stop := context.WithDeadline(ctx, time.Unix(b.Expires, 0))
+				m.collect(read, b.instance)
+				stop()
 			}
 		case errors.Is(err, ErrGone):
 			state, reason = Terminating, "instance_lost"
@@ -284,8 +288,10 @@ func (m *Manager) step(ctx context.Context, id string) error {
 			reason = "runner_unavailable"
 			m.disconnect(id)
 		}
-		if time.Now().Unix() >= b.Expires {
+		if left := b.Expires - time.Now().Unix(); left <= 0 {
 			state, reason, delay = Terminating, "expired", 0
+		} else if state == Ready {
+			delay = min(delay, max(1, left-finalSeconds))
 		}
 	}
 	if err != nil && !errors.Is(err, ErrPending) && !errors.Is(err, ErrGone) {

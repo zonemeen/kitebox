@@ -210,6 +210,20 @@ func TestUpgradeExistingState(t *testing.T) {
 	if err := db.QueryRow("SELECT initialized FROM workspaces WHERE volume='vol'").Scan(&initialized); err != nil || !initialized {
 		t.Fatal("legacy workspace treated as new", err)
 	}
+	// A later release left initialized false when a service failed before Ready.
+	if _, err := db.Exec(`UPDATE boxes SET uid='previous',reason='service_failed';
+	UPDATE workspaces SET initialized=FALSE;
+	INSERT INTO workspaces VALUES('alpha','unused','new','',FALSE)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initSchema(db, false); err != nil {
+		t.Fatal(err)
+	}
+	for volume, want := range map[string]bool{"vol": true, "new": false} {
+		if err := db.QueryRow("SELECT initialized FROM workspaces WHERE volume=$1", volume).Scan(&initialized); err != nil || initialized != want {
+			t.Fatal("incorrect attachment after upgrade", volume, initialized, err)
+		}
+	}
 	run, err := New(db, nil).Execution(t.Context(), "alpha", "box", "run", false)
 	if err != nil || run.State != "unknown" {
 		t.Fatal("unresolved execution", run, err)

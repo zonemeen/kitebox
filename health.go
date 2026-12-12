@@ -8,6 +8,13 @@ import (
 	"time"
 )
 
+const serviceUnhealthy = "service_unhealthy"
+
+// A failed application probe does not stop the Runner managing existing jobs.
+func canManageRuns(state, reason string) bool {
+	return state == Ready || state == Unavailable && reason == serviceUnhealthy
+}
+
 // observe records the last complete sample in the existing, version-fenced
 // reconciliation update. Reading a sandbox or scraping metrics never dials it.
 func (b *record) observe(h *Health) (state, reason string, delay int64) {
@@ -38,7 +45,7 @@ func (b *record) observe(h *Health) (state, reason string, delay int64) {
 			if b.State == Provisioning {
 				state, reason = Provisioning, "service_starting"
 			} else {
-				state, reason = Unavailable, "service_unhealthy"
+				state, reason = Unavailable, serviceUnhealthy
 			}
 		}
 	}

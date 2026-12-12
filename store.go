@@ -108,6 +108,11 @@ func initSchema(db *sql.DB, pg bool) error {
 			return err
 		}
 	}
+	// Older controllers only recorded the first attachment after service readiness.
+	if _, err = tx.Exec(`UPDATE workspaces SET initialized=TRUE WHERE NOT initialized
+	AND EXISTS (SELECT 1 FROM boxes WHERE boxes.tenant=workspaces.tenant AND boxes.volume=workspaces.volume AND uid<>'')`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -358,11 +363,6 @@ func (m *Manager) finish(b record, state, reason string, delay int64) error {
 		if err = audit(tx, b.tenant, b.ID, state); err != nil {
 			return err
 		}
-		if state == Ready && b.State == Provisioning && b.WorkspaceID != "" {
-			if _, err = tx.Exec("UPDATE workspaces SET initialized=TRUE WHERE volume=$1 AND owner=$2", b.WorkspaceID, b.ID); err != nil {
-				return err
-			}
-		}
 		if state == Terminated {
 			if _, err = tx.Exec("UPDATE workspaces SET owner='' WHERE owner=$1", b.ID); err != nil {
 				return err
@@ -370,6 +370,12 @@ func (m *Manager) finish(b record, state, reason string, delay int64) error {
 			if _, err = tx.Exec("UPDATE runs SET state='unknown' WHERE box=$1 AND state IN ('running','dispatching')", b.ID); err != nil {
 				return err
 			}
+		}
+	}
+	// Services can write before Ready, even if a concurrent delete won the version race.
+	if b.instance.CreateVolume && b.instance.UID != "" {
+		if _, err = tx.Exec("UPDATE workspaces SET initialized=TRUE WHERE volume=$1 AND owner=$2", b.WorkspaceID, b.ID); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()

@@ -130,12 +130,23 @@ func (m *Manager) execution(ctx context.Context, tenant, box, id string) (Execut
 	return x, err
 }
 
+func (m *Manager) executionClient(ctx context.Context, tenant, box string) (wire.RunnerClient, error) {
+	b, err := m.get(ctx, tenant, box)
+	if err != nil {
+		return nil, err
+	}
+	if !canManageRuns(b.State, b.Reason) || time.Now().Unix() >= b.Expires {
+		return nil, ErrConflict
+	}
+	return m.client(ctx, b.instance)
+}
+
 func (m *Manager) Execution(ctx context.Context, tenant, box, id string, cancel bool) (Execution, error) {
 	x, err := m.execution(ctx, tenant, box, id)
 	if err != nil || (x.State != "running" && x.State != "dispatching") {
 		return x, err
 	}
-	c, err := m.active(ctx, tenant, box)
+	c, err := m.executionClient(ctx, tenant, box)
 	if err != nil {
 		return x, err
 	}
@@ -191,11 +202,11 @@ func (m *Manager) collect(ctx context.Context, i Instance) {
 }
 
 func (m *Manager) follow(ctx context.Context, tenant, box, id string, after uint64, send func(*wire.Event) error) error {
-	c, err := m.active(ctx, tenant, box)
-	if err != nil {
+	if _, err := m.execution(ctx, tenant, box, id); err != nil {
 		return err
 	}
-	if _, err = m.execution(ctx, tenant, box, id); err != nil {
+	c, err := m.executionClient(ctx, tenant, box)
+	if err != nil {
 		return err
 	}
 	stream, err := c.Follow(ctx, &wire.Cursor{Id: id, After: after, Keepalive: true})
