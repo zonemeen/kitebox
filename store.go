@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS boxes (
 CREATE INDEX IF NOT EXISTS boxes_due ON boxes (due) WHERE state<>'Terminated';
 CREATE INDEX IF NOT EXISTS boxes_expiration ON boxes(expires) WHERE state IN ('Ready','Provisioning','Unavailable');
 CREATE INDEX IF NOT EXISTS boxes_owner ON boxes(tenant,created,id);
+CREATE INDEX IF NOT EXISTS boxes_active_tenant ON boxes(tenant) WHERE state<>'Terminated';
 CREATE TABLE IF NOT EXISTS workspaces (
  tenant TEXT NOT NULL, name TEXT NOT NULL, volume TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, PRIMARY KEY(tenant,name)
 );
@@ -130,17 +131,20 @@ func audit(tx *sql.Tx, tenant, id, action string) error {
 	return err
 }
 
-// SQLite serializes writes. PostgreSQL must lock the source row until the
-// execution is visible to a concurrent termination transaction.
-func (m *Manager) runInsert() string {
-	const insert = `INSERT INTO runs(id,box,idem,digest,state,created)
-	SELECT $1,id,$3,$4,'dispatching',$5 FROM boxes
-	WHERE id=$2 AND tenant=$6 AND state='Ready' AND expires>$5`
-	const replay = ` ON CONFLICT(box,idem) DO UPDATE SET idem=excluded.idem RETURNING id,digest,state,code`
+// SQLite uses a single connection. PostgreSQL must serialize lifecycle
+// decisions on the sandbox row until the transaction commits.
+func (m *Manager) forUpdate() string {
 	if _, local := m.db.Driver().(*sqlite.Driver); local {
-		return insert + replay
+		return ""
 	}
-	return insert + " FOR UPDATE" + replay
+	return " FOR UPDATE"
+}
+
+func (m *Manager) runInsert() string {
+	return `INSERT INTO runs(id,box,idem,digest,state,created)
+	SELECT $1,id,$3,$4,'dispatching',$5 FROM boxes
+	WHERE id=$2 AND tenant=$6 AND state='Ready' AND expires>$5` + m.forUpdate() + `
+	ON CONFLICT(box,idem) DO UPDATE SET idem=excluded.idem RETURNING id,digest,state,code`
 }
 
 func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateRequest) (Sandbox, error) {
@@ -240,32 +244,37 @@ func (m *Manager) List(ctx context.Context, tenant string, limit, offset int) ([
 }
 
 func (m *Manager) Renew(ctx context.Context, tenant, id string, expires, version int64) (Sandbox, error) {
-	b, err := m.Get(ctx, tenant, id)
-	if err != nil {
-		return Sandbox{}, err
-	}
-	if expires > b.Created+int64(MaxLife.Seconds()) || expires < b.Expires {
+	if version < 1 || expires < 1 {
 		return Sandbox{}, ErrInvalid
-	}
-	if expires == b.Expires && b.State == Ready && expires > time.Now().Unix() {
-		return b, nil
 	}
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Sandbox{}, err
 	}
 	defer tx.Rollback()
-	updated, err := scan(tx.QueryRow(`UPDATE boxes SET expires=$1,version=version+1 WHERE tenant=$2 AND id=$3 AND state='Ready' AND expires>$4 AND version=$5 RETURNING `+fields, expires, tenant, id, time.Now().Unix(), version))
-	if errors.Is(err, ErrMissing) {
+	b, err := scan(tx.QueryRowContext(ctx, "SELECT "+fields+" FROM boxes WHERE tenant=$1 AND id=$2"+m.forUpdate(), tenant, id))
+	if err != nil {
+		return Sandbox{}, err
+	}
+	// A lock wait can outlast the lease, even for a no-op request.
+	if b.State != Ready || b.Version != version || b.Expires <= time.Now().Unix() {
 		return Sandbox{}, ErrConflict
 	}
-	if err != nil {
+	if expires > b.Created+int64(MaxLife.Seconds()) || expires < b.Expires {
+		return Sandbox{}, ErrInvalid
+	}
+	if expires == b.Expires {
+		return b.Sandbox, nil
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE boxes SET expires=$1,version=version+1 WHERE id=$2", expires, id); err != nil {
 		return Sandbox{}, err
 	}
 	if err = audit(tx, tenant, id, "renew"); err != nil {
 		return Sandbox{}, err
 	}
-	return updated.Sandbox, tx.Commit()
+	b.Expires = expires
+	b.Version++
+	return b.Sandbox, tx.Commit()
 }
 
 func (m *Manager) Delete(ctx context.Context, tenant, id string) error {

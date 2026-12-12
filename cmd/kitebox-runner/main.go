@@ -9,12 +9,14 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
-	"kitebox/internal/runner"
-	"kitebox/internal/wire"
+	"github.com/zonemeen/kitebox/internal/runner"
+	"github.com/zonemeen/kitebox/internal/wire"
 )
 
 const socket = "/tmp/kitebox.sock"
@@ -43,6 +45,9 @@ func run(args []string) error {
 	}
 	if len(args) != 2 || (args[0] != "local" && args[0] != "tls") {
 		return errors.New("expected local|tls and sandbox id")
+	}
+	if os.Getpid() == 1 {
+		return supervise()
 	}
 	root, err := os.OpenRoot("/work")
 	if err != nil {
@@ -75,4 +80,38 @@ func run(args []string) error {
 	s := grpc.NewServer(opts...)
 	wire.RegisterRunnerServer(s, runner.New(args[1], root))
 	return s.Serve(l)
+}
+
+// In containers without an init, PID 1 adopts orphaned descendants. Keep its
+// wait loop separate so it can never consume an exec.Cmd's exit status.
+func supervise() error {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGTERM, os.Interrupt)
+	child, err := os.StartProcess("/proc/self/exe", os.Args, &os.ProcAttr{
+		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+	})
+	if err != nil {
+		return err
+	}
+	go func() {
+		for sig := range signals {
+			_ = child.Signal(sig)
+		}
+	}()
+	for {
+		var status syscall.WaitStatus
+		pid, err := syscall.Wait4(-1, &status, 0, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if pid == child.Pid {
+			if status.Signaled() {
+				os.Exit(128 + int(status.Signal()))
+			}
+			os.Exit(status.ExitStatus())
+		}
+	}
 }

@@ -13,10 +13,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/zonemeen/kitebox/internal/wire"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"kitebox/internal/wire"
 )
 
 // Authenticate returns the server-authorized tenant, never a client-selected tenant ID.
@@ -224,7 +224,7 @@ func (m *Manager) events(w http.ResponseWriter, r *http.Request, t Tenant) error
 	w.Header().Set("X-Accel-Buffering", "no")
 	return m.follow(r.Context(), t.Name, r.PathValue("box"), r.PathValue("run"), after, func(e *wire.Event) error {
 		switch e.Stream {
-		case "stdout", "stderr", "result", "gap":
+		case "stdout", "stderr", "result", "gap", "keepalive":
 		default:
 			return ErrUnavailable
 		}
@@ -233,6 +233,12 @@ func (m *Manager) events(w http.ResponseWriter, r *http.Request, t Tenant) error
 		}
 		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		defer rc.SetWriteDeadline(time.Time{})
+		if e.Stream == "keepalive" {
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return err
+			}
+			return rc.Flush()
+		}
 		data, err := json.Marshal(e)
 		if err != nil {
 			return err

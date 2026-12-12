@@ -1,4 +1,4 @@
-module kitebox
+module github.com/zonemeen/kitebox
 
 go 1.26.0
 

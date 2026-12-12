@@ -4,7 +4,7 @@ package main
 
 import (
 	"errors"
-	"kitebox"
+	"github.com/zonemeen/kitebox"
 )
 
 func cluster(config) (kitebox.Runtime, error) {

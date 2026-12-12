@@ -21,8 +21,8 @@ import (
 	"time"
 
 	_ "github.com/lib/pq"
-	"kitebox"
-	"kitebox/internal/docker"
+	"github.com/zonemeen/kitebox"
+	"github.com/zonemeen/kitebox/internal/docker"
 )
 
 type config struct {

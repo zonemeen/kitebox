@@ -6,8 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
-	"kitebox"
 	"testing"
+
+	"github.com/zonemeen/kitebox"
 )
 
 func TestInstanceIdentity(t *testing.T) {

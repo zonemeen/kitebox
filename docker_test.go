@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"kitebox"
-	"kitebox/internal/docker"
+	"github.com/zonemeen/kitebox"
+	"github.com/zonemeen/kitebox/internal/docker"
 )
 
 func TestDocker(t *testing.T) {
@@ -125,6 +125,12 @@ func TestDocker(t *testing.T) {
 	call("GET", path+"/entries?path=sub", "", nil, 200)
 	call("PUT", path+"/files?path=../outside", "", payload[:8], 400)
 	exec := path + "/executions"
+	// Leave one result unread until after another controller takes over and deletes the box.
+	unread := []byte(`{"argv":["sh","-c","exit 7"],"timeout_seconds":5}`)
+	var saved kitebox.Execution
+	if err := json.Unmarshal(call("POST", exec, "unread", unread, 202), &saved); err != nil {
+		t.Fatal(err)
+	}
 	cmd := []byte(`{"argv":["python","-c","import time;open('count','a').write('x');time.sleep(1);print('ok')"],"timeout_seconds":10}`)
 	var x kitebox.Execution
 	if err := json.Unmarshal(call("POST", exec, "cmd", cmd, 202), &x); err != nil {
@@ -149,12 +155,30 @@ func TestDocker(t *testing.T) {
 	if err := json.Unmarshal(call("POST", exec, "stop", []byte(`{"argv":["sleep","30"],"timeout_seconds":35}`), 202), &x); err != nil {
 		t.Fatal(err)
 	}
+	quiet, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(quiet, "GET", server.URL+"/v1/"+exec+"/"+x.ID+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.Body.Close()
+	if stream.StatusCode != 200 || stream.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatal("quiet subscription", stream.Status)
+	}
 	call("DELETE", exec+"/"+x.ID, "", nil, 200)
 	if !bytes.Contains(call("GET", exec+"/"+x.ID+"/events", "", nil, 200), []byte("canceled")) {
 		t.Fatal("cancel")
 	}
 	call("DELETE", path, "", nil, 202)
 	wait(path, kitebox.Terminated)
+	if err := json.Unmarshal(call("POST", exec, "unread", unread, 202), &dup); err != nil || dup.ID != saved.ID || dup.State != "exited" || dup.ExitCode == nil || *dup.ExitCode != 7 {
+		t.Fatal("lost execution result", dup, err)
+	}
+	call("POST", exec, "unread", cmd, 409)
 	path = create("b", spec)
 	if wait(path, kitebox.Ready).WorkspaceID != workspaceID {
 		t.Fatal("workspace identity changed")

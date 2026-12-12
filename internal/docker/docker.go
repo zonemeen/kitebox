@@ -11,9 +11,9 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/zonemeen/kitebox"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"kitebox"
 )
 
 type Runtime struct {

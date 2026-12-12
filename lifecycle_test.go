@@ -187,6 +187,7 @@ func TestUpgradeExistingState(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = db.Exec(schema + `
+	DROP INDEX boxes_active_tenant;
 	INSERT INTO workspaces VALUES('alpha','cache','vol','');
 	INSERT INTO boxes(id,tenant,idem,digest,profile,spec,workspace,volume,state,created,expires)
 	VALUES('box','alpha','a','','dev','{}','cache','vol','Terminated',1,2);
@@ -200,6 +201,10 @@ func TestUpgradeExistingState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	var active int
+	if err := db.QueryRow("SELECT COUNT(*) FROM boxes INDEXED BY boxes_active_tenant WHERE tenant='alpha' AND state<>'Terminated'").Scan(&active); err != nil || active != 0 {
+		t.Fatal("active quota index", active, err)
+	}
 	var initialized bool
 	if err := db.QueryRow("SELECT initialized FROM workspaces WHERE volume='vol'").Scan(&initialized); err != nil || !initialized {
 		t.Fatal("legacy workspace treated as new", err)
@@ -245,12 +250,20 @@ func TestRenewAndExpiry(t *testing.T) {
 	if _, err = m.Renew(ctx, "alpha", b.ID, b.Expires+100000, row.Version); !errors.Is(err, ErrInvalid) {
 		t.Fatal("max lease not enforced", err)
 	}
+	if _, err = m.Renew(ctx, "alpha", b.ID, b.Expires, 0); !errors.Is(err, ErrInvalid) {
+		t.Fatal("missing version accepted", err)
+	}
+	if same, err := m.Renew(ctx, "alpha", b.ID, b.Expires, row.Version); err != nil || same != row.Sandbox {
+		t.Fatal("unchanged expiry", same, err)
+	}
 	renewed, err := m.Renew(ctx, "alpha", b.ID, b.Expires+10, row.Version)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = m.Renew(ctx, "alpha", b.ID, b.Expires+20, row.Version); !errors.Is(err, ErrConflict) {
-		t.Fatal("stale version", err)
+	for _, expires := range []int64{renewed.Expires, renewed.Expires + 10} {
+		if _, err = m.Renew(ctx, "alpha", b.ID, expires, row.Version); !errors.Is(err, ErrConflict) {
+			t.Fatal("stale version", err)
+		}
 	}
 	if err = m.finish(row, Unavailable, "", 1); err != nil {
 		t.Fatal(err)
@@ -265,6 +278,7 @@ func TestRenewAndExpiry(t *testing.T) {
 	if err = m.reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
+	m.workers.Wait()
 	now, err = m.Get(ctx, "alpha", b.ID)
 	if err != nil || now.State != Terminating || now.Reason != "expired" {
 		t.Fatal("expiry", err, now)
@@ -280,9 +294,63 @@ func TestRenewAndExpiry(t *testing.T) {
 	if err = restarted.reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
+	restarted.workers.Wait()
 	now, err = restarted.Get(ctx, "alpha", b.ID)
 	if err != nil || now.State != Terminated {
 		t.Fatal("recovery", err, now)
+	}
+}
+
+type slowStarts struct {
+	Runtime
+	destroyed chan string
+}
+
+func (*slowStarts) Ensure(ctx context.Context, _ Instance) (string, error) {
+	<-ctx.Done()
+	return "", ErrPending
+}
+
+func (r *slowStarts) Destroy(_ context.Context, i Instance) error {
+	r.destroyed <- i.ID
+	return nil
+}
+
+func TestExpiryDuringSlowStarts(t *testing.T) {
+	m := testManager(t)
+	rt := &slowStarts{destroyed: make(chan string, 1)}
+	m.rt = rt
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer func() { cancel(); m.workers.Wait() }()
+	tenant := testTenant()
+	tenant.Limit = 40
+	in := CreateRequest{Profile: "dev", TTL: 60}
+	for range tenant.Limit - 1 {
+		if _, err := m.Create(ctx, tenant, newID(), in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Expire an unrelated sandbox while all startup slots remain occupied.
+	b, err := m.Create(ctx, tenant, "expires", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.ExecContext(ctx, "UPDATE boxes SET expires=0 WHERE id=$1", b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-rt.destroyed:
+		if got != b.ID {
+			t.Fatal("wrong sandbox", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("slow starts blocked cleanup")
 	}
 }
 

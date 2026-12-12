@@ -17,8 +17,8 @@ import (
 	"time"
 
 	_ "github.com/lib/pq"
+	"github.com/zonemeen/kitebox"
 	"k8s.io/client-go/rest"
-	"kitebox"
 )
 
 func TestDesktop(t *testing.T) {
@@ -128,7 +128,11 @@ func TestDesktop(t *testing.T) {
 		if _, err = a.Renew(ctx, "test", box.ID, box.Expires+20, box.Version); !errors.Is(err, kitebox.ErrConflict) {
 			t.Fatalf("stale version %v", err)
 		}
-		script := "echo saved > marker"
+		// The inner shell exits first. Its short-lived child must be reaped by PID 1.
+		script := `echo saved > marker
+			child=$(sh -c 'sleep 0.1 >/dev/null 2>&1 & echo $!')
+			sleep 1
+			test ! -e /proc/$child/status`
 		if cycle == 1 {
 			script = "grep -qx saved marker"
 		}

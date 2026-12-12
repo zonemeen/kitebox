@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zonemeen/kitebox/internal/wire"
 	"google.golang.org/grpc"
-	"kitebox/internal/wire"
 )
 
 var (
@@ -92,15 +92,21 @@ type Runtime interface {
 }
 
 type Manager struct {
-	db    *sql.DB
-	rt    Runtime
-	wake  chan struct{}
-	mu    sync.Mutex
-	conns map[string]*grpc.ClientConn
+	db      *sql.DB
+	rt      Runtime
+	wake    chan struct{}
+	work    chan struct{}
+	cleanup chan struct{}
+	workers sync.WaitGroup
+	mu      sync.Mutex
+	conns   map[string]*grpc.ClientConn
 }
 
 func New(db *sql.DB, rt Runtime) *Manager {
-	return &Manager{db: db, rt: rt, wake: make(chan struct{}, 1), conns: make(map[string]*grpc.ClientConn)}
+	return &Manager{
+		db: db, rt: rt, wake: make(chan struct{}, 1), conns: make(map[string]*grpc.ClientConn),
+		work: make(chan struct{}, 6), cleanup: make(chan struct{}, 2),
+	}
 }
 
 var name = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
@@ -146,6 +152,7 @@ func (m *Manager) Run(ctx context.Context) {
 			c.Close()
 		}
 	}()
+	defer m.workers.Wait()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	prune := time.NewTicker(time.Minute)
@@ -172,7 +179,20 @@ func (m *Manager) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rows, err := m.db.QueryContext(ctx, `SELECT id FROM boxes WHERE state<>'Terminated' AND due<=$1 AND claimed<=$1 ORDER BY due LIMIT 32`, now)
+	// Slow starts must not block expiry scans or occupy the cleanup slots.
+	if err := m.dispatch(ctx, now, true, m.cleanup); err != nil {
+		return err
+	}
+	return m.dispatch(ctx, now, false, m.work)
+}
+
+func (m *Manager) dispatch(ctx context.Context, now int64, terminating bool, slots chan struct{}) error {
+	free := cap(slots) - len(slots)
+	if free == 0 {
+		return nil
+	}
+	rows, err := m.db.QueryContext(ctx, `SELECT id FROM boxes WHERE state<>'Terminated' AND due<=$1 AND claimed<=$1
+	AND (state='Terminating')=$2 ORDER BY due LIMIT $3`, now, terminating, free)
 	if err != nil {
 		return err
 	}
@@ -189,18 +209,18 @@ func (m *Manager) reconcile(ctx context.Context) error {
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	var wg sync.WaitGroup
-	workers := make(chan struct{}, 8)
 	for _, id := range ids {
-		workers <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-workers }()
-			if err := m.step(ctx, id); err != nil && ctx.Err() == nil {
+		slots <- struct{}{}
+		m.workers.Go(func() {
+			err := m.step(ctx, id)
+			<-slots
+			if err != nil && ctx.Err() == nil {
 				slog.Error("sandbox reconcile", "id", id, "error", err)
+			} else if len(ids) == free {
+				m.signal()
 			}
 		})
 	}
-	wg.Wait()
 	return nil
 }
 
@@ -219,6 +239,11 @@ func (m *Manager) step(ctx context.Context, id string) error {
 	state, reason := b.State, b.Reason
 	delay := int64(1)
 	if state == Terminating {
+		// The last probe may predate a command's exit. Bound the final read
+		// so an unreachable Runner cannot hold up destruction.
+		final, stop := context.WithTimeout(ctx, 2*time.Second)
+		m.collect(final, b.instance)
+		stop()
 		m.disconnect(id)
 		err = m.rt.Destroy(ctx, b.instance)
 		if err == nil {
@@ -254,7 +279,7 @@ func (m *Manager) step(ctx context.Context, id string) error {
 		switch {
 		case err == nil:
 			state, delay = Ready, 10
-			m.collect(ctx, id, c)
+			m.collect(ctx, b.instance)
 		case errors.Is(err, ErrGone):
 			state, reason = Terminating, "instance_lost"
 		case errors.Is(err, ErrWorkspaceMissing):

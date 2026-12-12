@@ -16,7 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
-	"kitebox/internal/wire"
+	"github.com/zonemeen/kitebox/internal/wire"
 )
 
 func client(t *testing.T) (wire.RunnerClient, string) {

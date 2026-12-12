@@ -1,6 +1,6 @@
 syntax = "proto3";
 package kitebox.v1;
-option go_package = "kitebox/internal/wire";
+option go_package = "github.com/zonemeen/kitebox/internal/wire";
 
 service Runner {
   rpc Check(Empty) returns (Key);
@@ -29,6 +29,7 @@ message Result {
 message Cursor {
   string id = 1;
   uint64 after = 2;
+  bool keepalive = 3; // Request unsequenced keepalives while waiting for output.
 }
 message Event {
   uint64 seq = 1;

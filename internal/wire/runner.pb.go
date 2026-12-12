@@ -225,6 +225,7 @@ type Cursor struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	After         uint64                 `protobuf:"varint,2,opt,name=after,proto3" json:"after,omitempty"`
+	Keepalive     bool                   `protobuf:"varint,3,opt,name=keepalive,proto3" json:"keepalive,omitempty"` // Request unsequenced keepalives while waiting for output.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -271,6 +272,13 @@ func (x *Cursor) GetAfter() uint64 {
 		return x.After
 	}
 	return 0
+}
+
+func (x *Cursor) GetKeepalive() bool {
+	if x != nil {
+		return x.Keepalive
+	}
+	return false
 }
 
 type Event struct {
@@ -515,10 +523,11 @@ const file_internal_wire_runner_proto_rawDesc = "" +
 	"\x05state\x18\x02 \x01(\tR\x05state\x12 \n" +
 	"\texit_code\x18\x03 \x01(\x05H\x00R\bexitCode\x88\x01\x01B\f\n" +
 	"\n" +
-	"_exit_code\".\n" +
+	"_exit_code\"L\n" +
 	"\x06Cursor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
-	"\x05after\x18\x02 \x01(\x04R\x05after\"q\n" +
+	"\x05after\x18\x02 \x01(\x04R\x05after\x12\x1c\n" +
+	"\tkeepalive\x18\x03 \x01(\bR\tkeepalive\"q\n" +
 	"\x05Event\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x16\n" +
 	"\x06stream\x18\x02 \x01(\tR\x06stream\x12\x12\n" +
@@ -542,7 +551,7 @@ const file_internal_wire_runner_proto_rawDesc = "" +
 	"\x04Read\x12\x0f.kitebox.v1.Key\x1a\x11.kitebox.v1.Chunk0\x01\x12/\n" +
 	"\x05Write\x12\x11.kitebox.v1.Chunk\x1a\x11.kitebox.v1.Empty(\x01\x12,\n" +
 	"\x04List\x12\x0f.kitebox.v1.Key\x1a\x13.kitebox.v1.Listing\x12,\n" +
-	"\x06Remove\x12\x0f.kitebox.v1.Key\x1a\x11.kitebox.v1.EmptyB\x17Z\x15kitebox/internal/wireb\x06proto3"
+	"\x06Remove\x12\x0f.kitebox.v1.Key\x1a\x11.kitebox.v1.EmptyB+Z)github.com/zonemeen/kitebox/internal/wireb\x06proto3"
 
 var (
 	file_internal_wire_runner_proto_rawDescOnce sync.Once

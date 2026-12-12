@@ -8,8 +8,8 @@ import (
 
 	"k8s.io/client-go/rest"
 
-	"kitebox"
-	"kitebox/internal/kube"
+	"github.com/zonemeen/kitebox"
+	"github.com/zonemeen/kitebox/internal/kube"
 )
 
 func cluster(c config) (kitebox.Runtime, error) {

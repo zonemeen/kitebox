@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"kitebox/internal/wire"
+	"github.com/zonemeen/kitebox/internal/wire"
 )
 
 const (
@@ -194,6 +194,14 @@ func (s *Server) Follow(cur *wire.Cursor, stream grpc.ServerStreamingServer[wire
 		return err
 	}
 	after := cur.After
+	var idle *time.Timer
+	var heartbeat <-chan time.Time
+	if cur.Keepalive {
+		// Open a valid quiet subscription immediately, then only signal on idle.
+		idle = time.NewTimer(0)
+		defer idle.Stop()
+		heartbeat = idle.C
+	}
 	for {
 		j.mu.Lock()
 		first := j.seq - uint64(len(j.events))
@@ -210,9 +218,6 @@ func (s *Server) Follow(cur *wire.Cursor, stream grpc.ServerStreamingServer[wire
 		done, changed := j.result.State != "running", j.changed
 		j.mu.Unlock()
 		if e != nil {
-			if err := stream.Send(e); err != nil {
-				return err
-			}
 			after = e.Seq
 		} else if done {
 			return nil
@@ -221,7 +226,16 @@ func (s *Server) Follow(cur *wire.Cursor, stream grpc.ServerStreamingServer[wire
 			case <-stream.Context().Done():
 				return stream.Context().Err()
 			case <-changed:
+				continue
+			case <-heartbeat:
+				e = &wire.Event{Stream: "keepalive"}
 			}
+		}
+		if err := stream.Send(e); err != nil {
+			return err
+		}
+		if idle != nil {
+			idle.Reset(15 * time.Second)
 		}
 	}
 }

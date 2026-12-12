@@ -21,7 +21,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 
-	"kitebox"
+	"github.com/zonemeen/kitebox"
 )
 
 type Runtime struct {

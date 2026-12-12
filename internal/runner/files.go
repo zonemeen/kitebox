@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"kitebox/internal/wire"
+	"github.com/zonemeen/kitebox/internal/wire"
 )
 
 func fileError(err error) error {

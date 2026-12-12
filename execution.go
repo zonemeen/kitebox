@@ -7,9 +7,9 @@ import (
 	"io"
 	"time"
 
+	"github.com/zonemeen/kitebox/internal/wire"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"kitebox/internal/wire"
 )
 
 type Command struct {
@@ -34,36 +34,48 @@ func (m *Manager) active(ctx context.Context, tenant, id string) (wire.RunnerCli
 	return m.client(ctx, b.instance)
 }
 
-func (m *Manager) Start(ctx context.Context, tenant, id, key string, in Command) (Execution, error) {
+func keyedExecution(r row, want string) (Execution, error) {
 	var x Execution
+	var digest string
+	if err := r.Scan(&x.ID, &digest, &x.State, &x.ExitCode); err != nil {
+		return Execution{}, err
+	}
+	if digest != want {
+		return Execution{}, ErrConflict
+	}
+	return x, nil
+}
+
+func (m *Manager) Start(ctx context.Context, tenant, id, key string, in Command) (Execution, error) {
 	if key == "" || len(key) > 128 || len(in.Argv) == 0 || in.Argv[0] == "" || in.Timeout < 1 || in.Timeout > 86400 {
-		return x, ErrInvalid
+		return Execution{}, ErrInvalid
+	}
+	// Replays need only the durable record, even after the Runner is gone.
+	digest := hash(in)
+	existing := m.db.QueryRowContext(ctx, `SELECT r.id,r.digest,r.state,r.code FROM runs r JOIN boxes b ON b.id=r.box
+	WHERE b.tenant=$1 AND b.id=$2 AND r.idem=$3`, tenant, id, key)
+	x, err := keyedExecution(existing, digest)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return x, err
 	}
 	c, err := m.active(ctx, tenant, id)
 	if err != nil {
 		return x, err
 	}
-	x.ID = newID()
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return x, err
 	}
 	defer tx.Rollback()
-	var digest string
-	var old string
-	err = tx.QueryRowContext(ctx, m.runInsert(), x.ID, id, key, hash(in), time.Now().Unix(), tenant).Scan(&old, &digest, &x.State, &x.ExitCode)
+	// A concurrent first request may have claimed this key while we connected.
+	runID := newID()
+	inserted := tx.QueryRowContext(ctx, m.runInsert(), runID, id, key, digest, time.Now().Unix(), tenant)
+	x, err = keyedExecution(inserted, digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Execution{}, ErrConflict
 	}
-	if err != nil {
+	if err != nil || x.ID != runID {
 		return x, err
-	}
-	if x.ID != old {
-		if digest != hash(in) {
-			return x, ErrConflict
-		}
-		x.ID = old
-		return x, nil
 	}
 	if err = audit(tx, tenant, x.ID, "start"); err != nil {
 		return x, err
@@ -142,8 +154,8 @@ func (m *Manager) Execution(ctx context.Context, tenant, box, id string, cancel 
 }
 
 // Capture terminal results for disconnected callers, without storing output.
-func (m *Manager) collect(ctx context.Context, box string, c wire.RunnerClient) {
-	rows, err := m.db.QueryContext(ctx, "SELECT id,created FROM runs WHERE box=$1 AND state IN ('dispatching','running')", box)
+func (m *Manager) collect(ctx context.Context, i Instance) {
+	rows, err := m.db.QueryContext(ctx, "SELECT id,created FROM runs WHERE box=$1 AND state IN ('dispatching','running')", i.ID)
 	if err != nil {
 		return
 	}
@@ -156,13 +168,20 @@ func (m *Manager) collect(ctx context.Context, box string, c wire.RunnerClient) 
 		}
 	}
 	rows.Close()
+	if len(pending) == 0 {
+		return
+	}
+	c, err := m.client(ctx, i)
+	if err != nil {
+		return
+	}
 	for id, created := range pending {
 		res, err := c.Status(ctx, &wire.Key{Id: id})
 		if status.Code(err) == codes.NotFound && time.Now().Unix()-created > 10 {
 			res = &wire.Result{Id: id, State: "unknown"}
 		}
 		if res != nil && res.State != "running" {
-			_, _ = m.saveResult(ctx, box, res, id)
+			_, _ = m.saveResult(ctx, i.ID, res, id)
 		}
 	}
 }
@@ -175,7 +194,7 @@ func (m *Manager) follow(ctx context.Context, tenant, box, id string, after uint
 	if _, err = m.execution(ctx, tenant, box, id); err != nil {
 		return err
 	}
-	stream, err := c.Follow(ctx, &wire.Cursor{Id: id, After: after})
+	stream, err := c.Follow(ctx, &wire.Cursor{Id: id, After: after, Keepalive: true})
 	if err != nil {
 		return err
 	}
