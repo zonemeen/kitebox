@@ -22,9 +22,11 @@
 | `runner_claim` | 可选。只读执行器 PVC，挂载到 `/kitebox`。省略时使用镜像内执行器 |
 | `storage_class` | 启用保留工作区时必填。PVC 使用 ReadWriteOnce，申请规格中的磁盘容量 |
 
-默认工作区使用 emptyDir，CPU、内存和临时存储由资源请求与限制共同约束。Pod 最长运行 24 小时，短租约由控制服务回收。集群运行时不支持相应隔离等级时，不会退回普通容器。
+默认工作区使用 emptyDir，CPU、内存和临时存储由资源请求与限制共同约束。Pod 最长运行 24 小时。新沙箱的 Runner 按已确认的短租约退出。控制服务离线期间，已停止的 Pod 对象及工作区占用会保留到控制服务恢复。各节点和控制服务需保持时钟同步。集群运行时不支持相应隔离等级时，不会退回普通容器。
 
 ## 按规格启用的能力
+
+- [常驻服务](../README.zh-CN.md#常驻服务与应用就绪)由同一容器中的 Runner 管理。Pod 处于 `Running` 时仍需等待 KiteBox 沙箱进入 `Ready`。无需为每个应用新增 Service、探针容器或 RBAC 权限。
 
 - 保留 `kitebox-isolation` 的默认拒绝规则。`network` 省略或为 `none` 时不设置网络标签。对于 `network: web`，在工作负载命名空间另行应用 [egress.yaml](../deploy/egress.yaml)。按实际 DNS 标签、集群网段和出口要求调整规则。仅允许访问指定模型服务时，可将目标限制为受控出口代理，并在 `env` 中设置无凭据的 `HTTPS_PROXY`。
 - `ports` 只控制通过 Runner 访问的回环 HTTP 和 WebSocket 服务。保持 Pod 入站规则仅放行控制服务到 8443。额外只读卷来自工作负载命名空间中预置的 PVC，需确认访问模式、权限和可调度节点。
@@ -34,4 +36,4 @@
 
 `make test-cluster` 使用本机 Docker Desktop、kubectl、OpenSSL、Go 和 hostpath 存储类。测试进程通过临时 ServiceAccount 权限访问真实 Kubernetes API，使用两个独立连接池连接临时 PostgreSQL，通过端口转发建立两个控制实例到 Runner 的双向 TLS 连接。测试不需要企业环境或模型密钥。
 
-这项测试覆盖创建、配额、重复申请、续租冲突、命令执行、回收和同卷重挂。目标集群的 CNI 强制隔离、RuntimeClass、私有镜像仓库、生产存储故障和容量上限需要在部署环境验证。
+这项测试覆盖创建、配额、重复申请、续租冲突、Redis 服务就绪与退出后重启、命令执行、回收和同卷重挂。目标集群的 CNI 强制隔离、RuntimeClass、私有镜像仓库、生产存储故障和容量上限需要在部署环境验证。

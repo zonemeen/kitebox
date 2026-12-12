@@ -7,6 +7,17 @@ security:
   - bearer: []
   - workload: []
 paths:
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: 返回控制服务请求计数和当前租户活跃沙箱及服务的最近采样
+      responses:
+        '200':
+          description: Prometheus 文本格式
+          content:
+            text/plain:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
   /v1/sandboxes:
     post:
       operationId: createSandbox
@@ -57,7 +68,7 @@ paths:
       - $ref: '#/components/parameters/Box'
     post:
       operationId: renewSandbox
-      description: 仅可延长有效的 Ready 租约。取得行锁后校验版本和到期时间。版本过旧或租约到期返回 409，到期时间不变时仍须提供当前版本。
+      description: 仅可延长有效的 Ready 租约。取得行锁后校验版本和到期时间。版本过旧或租约到期返回 409，到期时间不变时仍须提供当前版本。若续租已写入但 Runner 未确认，返回 503。重新查询当前版本后可重试相同目标时间。
       requestBody:
         required: true
         content:
@@ -261,6 +272,29 @@ components:
       minimum: 1024
       maximum: 65535
       not: {const: 8443}
+    ServiceStatus:
+      type: object
+      required: [name, state, restarts]
+      properties:
+        name: {type: string}
+        state: {enum: [starting, ready, unhealthy, restarting, failed]}
+        reason: {type: string, description: 启动失败、探针失败、启动超时或退出状态}
+        restarts: {type: integer, minimum: 0}
+        startup_ms: {type: integer, description: 本次启动到首次通过探针的毫秒数}
+        cpu_usage_usec: {type: integer, description: 当前主进程累计 CPU 微秒数}
+        rss_bytes: {type: integer, description: 主进程常驻内存字节数}
+    Health:
+      type: object
+      required: [checked_at]
+      description: 控制服务最后收到的采样。实例失联或已终止时保留历史值。
+      properties:
+        checked_at: {type: integer, format: int64}
+        startup_ms: {type: integer, description: 创建至首次就绪的估算毫秒数，创建时间精度为秒}
+        cpu_usage_usec: {type: integer, description: 沙箱累计 CPU 微秒数}
+        memory_bytes: {type: integer, description: 沙箱当前内存字节数}
+        services:
+          type: array
+          items: {$ref: '#/components/schemas/ServiceStatus'}
     Sandbox:
       type: object
       required: [id, profile, state, created_at, expires_at, version]
@@ -272,9 +306,10 @@ components:
           uniqueItems: true
           items: {$ref: '#/components/schemas/ServicePort'}
         workspace: {type: string}
+        health: {$ref: '#/components/schemas/Health'}
         workspace_id: {type: string, pattern: '^[0-9a-f]{32}$', description: 保留工作区的唯一标识，重新挂载时保持不变}
         state: {enum: [Provisioning, Ready, Unavailable, Terminating, Terminated]}
-        reason: {type: string, description: workspace_missing 表示已有工作区的存储缺失或不匹配}
+        reason: {type: string, description: service_failed 表示常驻服务重试耗尽，workspace_missing 表示已有工作区的存储缺失或不匹配}
         version: {type: integer}
         created_at: {type: integer, format: int64}
         expires_at: {type: integer, format: int64}

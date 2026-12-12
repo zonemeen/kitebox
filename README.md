@@ -61,7 +61,7 @@ kill "$controller"
 
 The `data` field in the stdout event is Base64-encoded. It decodes to `HELLO KITEBOX` followed by a newline. A successful run returns `state` set to `exited` and `exit_code` set to 0.
 
-Stopping the controller leaves the sandboxes and state database intact. The controller resumes managing existing leases when it restarts. In single-host mode, cleanup of expired sandboxes pauses while the controller is offline.
+Stopping the controller leaves the sandboxes and state database intact. The controller resumes managing existing leases when it restarts. New Runners also enforce their last confirmed deadline while the controller is offline.
 
 ## API behavior and limits
 
@@ -113,6 +113,35 @@ Merge only the fields you need into a tenant's profile in [kitebox.json](kitebox
 - **Execution.** The working directory, default home and file API root share `work_dir` (default `/work`). The UID defaults to 65532 and the GID to the UID. Keep them consistent when reattaching a workspace. `tmp_mib` sizes `/tmp` (default 32 MiB). For each additional mount, specify a private memory filesystem size or an existing read-only Docker volume or PVC. Mount paths must be absolute and disjoint. Use `env` for non-secret settings only. Values appear in the profile snapshot and Runner arguments.
 - **Nested isolation.** Omit `seccomp_profile` to keep the runtime default. The optional [bubblewrap profile](deploy/bwrap.json) requires unprivileged user namespaces and compatible host security policies. Docker resolves the path from the controller's working directory. On Kubernetes, provision that relative path under each eligible node's kubelet seccomp directory. The profile permits additional system calls. Review it for your runtime before enabling it.
 
+### Managed services and readiness
+
+Merge these fields into the sample `python` profile to start a preview server with the sandbox. `services` defines processes and probes. Only `ports` grants proxy access. Leave an internal service out of `ports` to keep it private.
+
+```json
+{
+  "ports": [4500],
+  "services": [{
+    "name": "preview",
+    "argv": ["python", "-m", "http.server", "4500", "--bind", "127.0.0.1"],
+    "port": 4500,
+    "http_path": "/",
+    "startup_seconds": 15,
+    "restart_limit": 2
+  }]
+}
+```
+
+- The Runner starts foreground commands in the workspace and stops their process groups at shutdown. Each service needs a unique name and probe port within the profile. Controller restarts leave running services intact. Ordinary executions are never automatically replayed.
+- A sandbox becomes `Ready` after every service passes its probe. Probes connect to `127.0.0.1` over TCP. Set `http_path` to require a 2xx response to an HTTP GET without following redirects. The startup deadline defaults to 30 seconds and allows up to 120 seconds.
+- After startup, probes run one second apart with a one-second timeout. The first failure gates service access. The controller marks the sandbox `Unavailable` on its next sample. Three consecutive failures, a process exit or a startup timeout trigger the restart policy. `restart_limit` allows 0–10 restarts per service over the sandbox lifetime and defaults to 0. Retries wait one second initially and double the delay up to 16 seconds. Exhausting the budget terminates the sandbox with `service_failed`.
+- `GET /v1/sandboxes/{box}` returns the latest `health` sample. `checked_at` records its time. `startup_ms` estimates the time to first readiness from the second-precision creation timestamp. `services` reports state, failure reason, restart count and startup latency for the current attempt. Sandbox CPU time and memory come from cgroup v2. Service CPU time and RSS cover the main process only. Missing readings are omitted. The authenticated `/metrics` endpoint exports these samples for the caller's tenant without contacting each Runner.
+
+### Controller outages and renewals
+
+New Runners exit at the last confirmed deadline. Docker removes the container. After recovery, the controller cleans up Kubernetes Pod objects and releases quotas and workspace locks. This relies on a working Runner and host clock. Use runtime-enforced deadlines if you require independent termination guarantees.
+
+The controller commits a renewal before sending a signed deadline to the Runner. A 503 can mean the write succeeded without acknowledgement. Fetch the current `version` and `expires_at`, then retry the same target with that version. A Runner that missed the update still exits at its previous deadline. Sandboxes created before the upgrade retain the previous lease behavior.
+
 ### Retained workspaces
 
 Workspaces are temporary by default. Retained workspaces use Docker named volumes or Kubernetes persistent volume claims (PVCs). The `workspace_id` returned when you create or query a sandbox stays the same across reattachments. Recreating a workspace with the same name assigns a new ID. If previously used storage is missing, the sandbox terminates with `workspace_missing` and the workspace record remains available for recovery. Standard Docker named volumes lack a hard per-directory quota. Use them for trusted workloads or with separate storage quotas.
@@ -125,7 +154,7 @@ Before upgrading, back up the state database and stop the old controllers. Updat
 
 **Standard containers share the host kernel.** The default single-host setup is intended for trusted workloads. Before running mutually untrusted code, configure and verify an isolation runtime such as gVisor or Kata, network policies, and node resource limits. Keep Docker sockets, controller tokens, and cluster management credentials out of sandboxes. Each sandbox is a single trust domain. Processes inside it can affect each other.
 
-The database stores sandbox records, execution states, idempotency digests, and key lifecycle audit events. Command arguments and file contents stay out of the database. For long-running deployments, back up, export, and archive records according to your organization’s retention policy.
+The database stores sandbox records, execution states, idempotency digests, and key lifecycle audit events. Profile snapshots include service arguments. Keep secrets out of them. Ad hoc execution arguments and file contents stay out of the database. For long-running deployments, back up, export, and archive records according to your organization’s retention policy.
 
 ## Development and testing
 
@@ -134,8 +163,8 @@ The database stores sandbox records, execution states, idempotency digests, and 
 | `make build` | Builds the controller for the host and the Runner for Linux. Set `RUNNER_ARCH=amd64` or `RUNNER_ARCH=arm64` to cross-compile the Runner. |
 | `make cluster` | Builds the Linux controller with the Kubernetes adapter and the Linux Runner. |
 | `make test` | Runs static checks and Go tests with race detection, covering SQLite, the Runner, authentication, Kubernetes resources, and certificates. |
-| `make test-docker` | Uses the locally cached example image to test command execution, file transfers, controller restarts, cancellation, retained workspaces, and expiry cleanup in real containers. |
-| `make test-cluster` | Uses Docker Desktop’s `docker-desktop` cluster. Creates a temporary namespace and PostgreSQL instance, verifies two controller replicas and mutual TLS, then cleans up. |
+| `make test-docker` | Uses the locally cached example image to test command execution, file transfers, controller restarts, cancellation, retained workspaces, application recovery and offline expiry in real containers. |
+| `make test-cluster` | Uses Docker Desktop’s `docker-desktop` cluster. Creates a temporary namespace and PostgreSQL instance, verifies two controller replicas, service recovery and mutual TLS, then cleans up. |
 
 The core logic lives in [kitebox.go](kitebox.go), [store.go](store.go), [execution.go](execution.go), and [http.go](http.go). Runtime adapters and the Runner live under `internal/`. The executable entry points are in `cmd/`. The repository includes the [Runner protocol definition](internal/wire/runner.proto) and generated Go files.
 

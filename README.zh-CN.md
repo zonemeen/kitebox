@@ -57,7 +57,7 @@ kb_wait Terminated
 kill "$controller"
 ```
 
-输出流中 stdout 的 `data` 为 Base64，解码结果是 `HELLO KITEBOX` 和换行。正常结束时 `state` 为 `exited`，`exit_code` 为 0。停止控制服务不会清空实例或状态库，重启后会接管原租约。单机服务停机期间没有独立的到期回收进程。
+输出流中 stdout 的 `data` 为 Base64，解码结果是 `HELLO KITEBOX` 和换行。正常结束时 `state` 为 `exited`，`exit_code` 为 0。停止控制服务不会清空实例或状态库，重启后会接管原租约。新沙箱的 Runner 在控制服务离线期间仍会按已确认的租约退出。
 
 ## 使用约定
 
@@ -109,6 +109,35 @@ kill "$controller"
 - **运行环境**的工作目录、默认 HOME 和文件接口根目录由 `work_dir` 统一指定，默认 `/work`。UID 默认 65532，GID 默认跟随 UID。重挂工作区时应保持一致。`tmp_mib` 设置 `/tmp` 容量，默认 32 MiB。额外挂载可以指定独立内存盘容量，也可以只读挂载已有 Docker 卷或 PVC。路径必须为绝对路径且互不嵌套。`env` 会出现在规格快照和 Runner 参数中，仅用于非敏感配置。
 - **嵌套隔离**默认沿用运行时的 seccomp 策略。可选的 [bubblewrap 配置](deploy/bwrap.json) 需要宿主支持非特权用户命名空间，并允许相应操作。Docker 从控制服务启动目录解析相对路径。Kubernetes 需要在每个候选节点的 kubelet seccomp 目录下预置同名文件。此配置增加了允许的系统调用，启用前请在目标运行时评估。
 
+### 常驻服务与应用就绪
+
+将以下字段加入示例 `python` 规格即可随沙箱启动一个预览服务。`services` 定义进程和探针，`ports` 独立授权代理访问。仅供沙箱内部使用的服务可以不加入 `ports`。
+
+```json
+{
+  "ports": [4500],
+  "services": [{
+    "name": "preview",
+    "argv": ["python", "-m", "http.server", "4500", "--bind", "127.0.0.1"],
+    "port": 4500,
+    "http_path": "/",
+    "startup_seconds": 15,
+    "restart_limit": 2
+  }]
+}
+```
+
+- Runner 在工作目录执行前台命令，随沙箱关闭进程组。服务名称和探测端口在规格内各自唯一。控制服务重启不会重复启动这些进程，普通执行命令也不会自动重放。
+- 只有全部服务通过检查，沙箱才进入 `Ready`。探针连接 `127.0.0.1`，默认检查 TCP 连接。指定 `http_path` 后改用 HTTP GET，只接受 2xx，禁止重定向。启动时限默认 30 秒，最长 120 秒。
+- 就绪后每次探测限时 1 秒，间隔 1 秒。首次失败暂停服务访问，控制服务在下次采样时标记 `Unavailable`。连续失败 3 次、进程退出或启动超时触发重启。`restart_limit` 是每个服务在本次沙箱生命周期内的重启上限，范围 0–10，默认 0。重试从 1 秒开始退避，每次翻倍，最多等待 16 秒。次数耗尽后沙箱以 `service_failed` 回收。
+- `GET /v1/sandboxes/{box}` 返回最近一次 `health` 采样。`checked_at` 是采样时间，`startup_ms` 是从创建到首次就绪的估算耗时，创建时间精度为秒。`services` 列出每个服务的状态、故障原因、重启次数和本次启动到探针通过的耗时。沙箱 CPU 累计用时与当前内存取自 cgroup v2，服务 CPU 和 RSS 只统计主进程，无法采集时省略。`/metrics` 按租户公开这些指标，无需逐个访问 Runner。
+
+### 控制服务离线与续租
+
+新沙箱的 Runner 在已确认的截止时间自行退出。Docker 随后删除容器，Kubernetes 的 Pod 对象、配额及工作区占用由控制服务恢复后清理。该机制依赖 Runner 和宿主时钟正常工作。需要独立强制截止时仍应使用运行时提供的限制。
+
+控制服务先持久化续租，再向 Runner 发送签名确认。若返回 503，续租可能已经写入。先重新查询 `version` 和 `expires_at`，再用当前版本重试相同目标时间。未收到新期限的 Runner 仍按原期限退出。升级前已有的沙箱沿用原租约机制。
+
 ### 保留工作区
 
 工作区默认使用临时存储。保留工作区时，Docker 使用具名卷，Kubernetes 使用 PVC。创建或查询沙箱返回的 `workspace_id` 在重挂后保持不变，同名重建会分配新 ID。已使用的卷缺失时，沙箱会以 `workspace_missing` 结束，工作区记录保留供恢复。Docker 普通具名卷没有目录级容量硬限制，仅在可信场景或有独立存储配额时开启。
@@ -121,7 +150,7 @@ kill "$controller"
 
 **普通容器共享宿主内核。** 默认单机配置用于可信作业。运行相互不信任的代码前，应配置并验收 gVisor 或 Kata 等隔离运行时、网络和节点资源限制。不要把 Docker 套接字、控制面令牌或集群管理凭据传入沙箱。每个沙箱是一个信任域，同一沙箱中的进程可以互相影响。
 
-状态库保留实例、执行状态、幂等摘要和关键生命周期审计。命令参数和文件正文不入库。需要长期运行时应按组织要求备份、导出和归档历史记录。
+状态库保留实例、执行状态、幂等摘要和关键生命周期审计。规格快照包含常驻服务的启动参数，禁止填入密钥。临时执行的命令参数和文件正文不入库。需要长期运行时应按组织要求备份、导出和归档历史记录。
 
 ## 开发与验证
 
@@ -130,8 +159,8 @@ kill "$controller"
 | `make build` | 本机控制服务与 Linux Runner。交叉编译时可设 `RUNNER_ARCH=amd64` 或 `arm64` |
 | `make cluster` | 含 Kubernetes 适配器的 Linux 控制服务与 Runner |
 | `make test` | 静态检查、Go 竞态检测、SQLite、执行器、认证、集群资源与证书测试 |
-| `make test-docker` | 需要本地已存在示例镜像。真实容器执行、文件往返、重启接管、取消、工作区和过期清理 |
-| `make test-cluster` | 仅使用 Docker Desktop 的 `docker-desktop` 集群，创建临时命名空间和 PostgreSQL，验证双副本与双向 TLS，退出后清理 |
+| `make test-docker` | 需要本地已存在示例镜像。真实容器执行、文件往返、重启接管、取消、工作区、应用恢复和离线到期回收 |
+| `make test-cluster` | 仅使用 Docker Desktop 的 `docker-desktop` 集群，创建临时命名空间和 PostgreSQL，验证双副本、服务恢复与双向 TLS，退出后清理 |
 
 核心逻辑在 [kitebox.go](kitebox.go)、[store.go](store.go)、[execution.go](execution.go) 和 [http.go](http.go)。运行时适配器与沙箱内执行器在 `internal/`，进程入口在 `cmd/`。内部协议源文件为 [runner.proto](internal/wire/runner.proto)，生成的 Go 文件随源码提供。
 
