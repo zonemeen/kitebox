@@ -2,8 +2,10 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -62,8 +64,18 @@ func run(args []string) error {
 	if len(args) == 2 {
 		args = append(args, "/work")
 	}
+	var launch wire.Launch
+	env := args[3:]
+	if len(env) > 0 {
+		if raw, ok := strings.CutPrefix(env[0], "--launch="); ok {
+			if err := json.Unmarshal([]byte(raw), &launch); err != nil {
+				return err
+			}
+			env = env[1:]
+		}
+	}
 	// exec.Command resolves argv[0] against the Runner's PATH before setting Cmd.Env.
-	for _, arg := range args[3:] {
+	for _, arg := range env {
 		if value, ok := strings.CutPrefix(arg, "PATH="); ok {
 			if err := os.Setenv("PATH", value); err != nil {
 				return err
@@ -99,8 +111,21 @@ func run(args []string) error {
 	}
 	defer l.Close()
 	s := grpc.NewServer(opts...)
-	wire.RegisterRunnerServer(s, runner.New(args[1], root, args[3:]...))
-	return s.Serve(l)
+	r := runner.New(args[1], root, env...)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	if len(launch.VerifyKey) > 0 {
+		if err := r.ArmLease(launch.ExpiresAt, launch.VerifyKey, stop); err != nil {
+			return err
+		}
+	}
+	wait := r.StartServices(ctx, launch.Services)
+	wire.RegisterRunnerServer(s, r)
+	go func() { <-ctx.Done(); s.Stop() }()
+	err = s.Serve(l)
+	stop()
+	wait()
+	return err
 }
 
 // In containers without an init, PID 1 adopts orphaned descendants. Keep its

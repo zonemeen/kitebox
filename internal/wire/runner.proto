@@ -3,7 +3,7 @@ package kitebox.v1;
 option go_package = "github.com/zonemeen/kitebox/internal/wire";
 
 service Runner {
-  rpc Check(Empty) returns (Key);
+  rpc Check(Lease) returns (CheckResult);
   rpc Start(Command) returns (Result);
   rpc Status(Key) returns (Result);
   rpc Cancel(Key) returns (Result);
@@ -17,6 +17,32 @@ service Runner {
 }
 
 message Empty {}
+message Lease {
+  int64 expires_at = 1;
+  bytes signature = 2;
+}
+// The first field preserves the identity check with older Runners.
+message CheckResult {
+  string id = 1;
+  Health health = 2;
+  int64 expires_at = 3;
+}
+message Health {
+  int64 checked_at = 1;
+  optional int64 startup_ms = 2;
+  optional uint64 cpu_usage_usec = 3;
+  optional uint64 memory_bytes = 4;
+  repeated ServiceStatus services = 5;
+}
+message ServiceStatus {
+  string name = 1;
+  string state = 2;
+  string reason = 3;
+  optional uint32 restarts = 4;
+  optional int64 startup_ms = 5;
+  optional uint64 cpu_usage_usec = 6;
+  optional uint64 rss_bytes = 7;
+}
 message Key { string id = 1; }
 message Command {
   string id = 1;

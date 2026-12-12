@@ -25,21 +25,21 @@ const (
 
 type Server struct {
 	wire.UnimplementedRunnerServer
-	id    string
-	root  *os.Root
-	env   []string
-	mu    sync.Mutex
-	jobs  map[string]*job
-	slots chan struct{}
+	id        string
+	root      *os.Root
+	env       []string
+	mu        sync.Mutex
+	jobs      map[string]*job
+	slots     chan struct{}
+	services  []*service
+	verifyKey []byte
+	expires   int64
+	timer     *time.Timer
 }
 
 func New(id string, root *os.Root, env ...string) *Server {
 	defaults := []string{"HOME=" + root.Name(), "TMPDIR=/tmp", "PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8"}
 	return &Server{id: id, root: root, env: append(defaults, env...), jobs: make(map[string]*job), slots: make(chan struct{}, 8)}
-}
-
-func (s *Server) Check(context.Context, *wire.Empty) (*wire.Key, error) {
-	return &wire.Key{Id: s.id}, nil
 }
 
 type job struct {
@@ -86,13 +86,18 @@ func (s *Server) Start(_ context.Context, req *wire.Command) (*wire.Result, erro
 	return j.snapshot(), nil
 }
 
-func (j *job) run(ctx context.Context, dir string, env []string) {
-	cmd := exec.CommandContext(ctx, j.command.Argv[0], j.command.Argv[1:]...)
+func command(ctx context.Context, dir string, env, argv []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func (j *job) run(ctx context.Context, dir string, env []string) {
+	cmd := command(ctx, dir, env, j.command.Argv)
 	cmd.Stdout = output{j, "stdout"}
 	cmd.Stderr = output{j, "stderr"}
 	err := cmd.Run()

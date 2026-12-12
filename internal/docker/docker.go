@@ -136,7 +136,7 @@ func (d Runtime) ensureContainer(ctx context.Context, i kitebox.Instance) (strin
 		"--pids-limit=128", fmt.Sprintf("--tmpfs=/tmp:rw,nosuid,nodev,size=%dm,mode=1777", p.TmpMiB),
 		fmt.Sprintf("--cpus=%.3f", float64(p.CPUMillis)/1000), fmt.Sprintf("--memory=%dm", p.MemoryMiB),
 		"--log-driver=none", p.Image)
-	args = append(args, p.RunnerArgs("local", i.ID)...)
+	args = append(args, i.RunnerArgs("local")...)
 	return d.do(ctx, args...)
 }
 

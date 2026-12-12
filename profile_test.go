@@ -13,6 +13,11 @@ func TestProfile(t *testing.T) {
 		t.Fatal("unexpected defaults", p)
 	}
 	for _, invalid := range []string{
+		`{"services":[{"name":"web","port":4500}]}`,
+		`{"services":[{"name":"web","port":8443,"argv":["start"]}]}`,
+		`{"services":[{"name":"web","port":4500,"argv":["start"],"restart_limit":-1}]}`,
+		`{"services":[{"name":"web","port":4500,"argv":["start"],"http_path":"https://example.com"}]}`,
+		`{"services":[{"name":"web","port":4500,"argv":["start"]},{"name":"api","port":4500,"argv":["start"]}]}`,
 		`{"network":"host"}`, `{"network":"container:other"}`, `{"ports":[80]}`,
 		`{"ports":[8443]}`, `{"ports":[65536]}`, `{"ports":[4500,4500]}`,
 		`{"uid":-1}`, `{"gid":-1}`, `{"tmp_mib":-1}`, `{"work_dir":"/identity"}`,

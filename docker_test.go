@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,6 +44,24 @@ func TestDocker(t *testing.T) {
 	custom.Mounts = []kitebox.Mount{{Path: "/scratch", SizeMiB: 16}}
 	custom.Env = map[string]string{"TMPDIR": "/scratch"}
 	tenant.Profiles["custom"] = custom
+	// The socket opens before the application is ready. A marker can also
+	// simulate a non-responsive process without terminating the listener.
+	app := custom
+	app.Ports = []int{4500}
+	app.Services = []kitebox.Service{{Name: "api", Port: 4500, HTTPPath: "/ready", RestartLimit: 1, Argv: []string{"python", "-c", `import http.server, os, time
+from pathlib import Path
+Path('hang').unlink(missing_ok=True)
+started=time.monotonic()
+with open('boots','a') as out: out.write('x')
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if Path('hang').exists(): time.sleep(20)
+        if self.path=='/ready' and time.monotonic()-started<1.5: self.send_response(503)
+        else: self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'ok')
+http.server.HTTPServer(('127.0.0.1',4500), Handler).serve_forever()`}}}
+	tenant.Profiles["app"] = app
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	var server *httptest.Server
 	var shutdown func()
@@ -56,7 +75,7 @@ func TestDocker(t *testing.T) {
 		done := make(chan struct{})
 		go func() { defer close(done); m.Run(ctx) }()
 		server = httptest.NewServer(m.Handler(func(r *http.Request) (kitebox.Tenant, bool) { return tenant, true }))
-		shutdown = func() { server.Close(); cancel(); <-done; db.Close() }
+		shutdown = func() { server.Close(); cancel(); <-done; db.Close(); shutdown = func() {} }
 	}
 	boot()
 	defer func() { shutdown() }()
@@ -88,6 +107,7 @@ func TestDocker(t *testing.T) {
 		t.Helper()
 		var box kitebox.Sandbox
 		for range 200 {
+			box = kitebox.Sandbox{}
 			if err := json.Unmarshal(call("GET", path, "", nil, 200), &box); err != nil {
 				t.Fatal(err)
 			}
@@ -219,8 +239,40 @@ func TestDocker(t *testing.T) {
 	call("DELETE", path, "", nil, 202)
 	wait(path, kitebox.Terminated)
 	call("DELETE", "workspaces/saved", replacement, nil, 204)
+	service := create("app", `{"profile":"app","ttl_seconds":75}`)
+	ready := wait(service, kitebox.Ready)
+	if ready.Health == nil || len(ready.Health.Services) != 1 || ready.Health.Services[0].GetStartupMs() < 1500 ||
+		ready.Health.MemoryBytes == nil || ready.Health.CpuUsageUsec == nil || ready.Health.Services[0].RssBytes == nil || ready.Health.Services[0].CpuUsageUsec == nil {
+		t.Fatal("incorrect readiness or resource sample", ready.Health)
+	}
+	t.Log("application ready", ready.Health)
+	if string(call("GET", service+"/ports/4500/", "", nil, 200)) != "ok" {
+		t.Fatal("service proxy")
+	}
+	shutdown()
+	boot()
+	if got := string(call("GET", service+"/files?path=boots", "", nil, 200)); got != "x" {
+		t.Fatal("controller replayed service", got)
+	}
+	for attempt := 0; attempt <= 1; attempt++ {
+		call("PUT", service+"/files?path=hang", "", []byte("1"), 204)
+		wait(service, kitebox.Unavailable)
+		call("GET", service+"/ports/4500/", "", nil, 409)
+		if attempt == 0 {
+			recovered := wait(service, kitebox.Ready)
+			if recovered.Health.Services[0].GetRestarts() != 1 || recovered.Health.Services[0].Reason != "" || string(call("GET", service+"/files?path=boots", "", nil, 200)) != "xx" {
+				t.Fatal("restart", recovered.Health)
+			}
+			t.Log("recovered", recovered.Health)
+		}
+	}
+	failed := wait(service, kitebox.Terminated)
+	if failed.Reason != "service_failed" || failed.Health.Services[0].Reason != "probe_failed" || failed.Health.Services[0].GetRestarts() != 1 {
+		t.Fatal("restart budget", failed)
+	}
+	t.Log("restart budget exhausted", failed.Health)
 	ephemeral := create("expire", `{"profile":"custom","ttl_seconds":7}`)
-	wait(ephemeral, kitebox.Ready)
+	original := wait(ephemeral, kitebox.Ready)
 	verify := []byte(`{"argv":["python","-c","import os,tempfile; assert (os.getcwd(),os.getuid(),os.getgid(),tempfile.gettempdir()) == ('/project',1101,1202,'/scratch'); open('custom','w').write(os.environ['HOME'])"],"timeout_seconds":3}`)
 	if err := json.Unmarshal(call("POST", ephemeral+"/executions", "custom", verify, 202), &x); err != nil {
 		t.Fatal(err)
@@ -229,6 +281,33 @@ func TestDocker(t *testing.T) {
 		string(call("GET", ephemeral+"/files?path=custom", "", nil, 200)) != "/project" {
 		t.Fatal("custom profile")
 	}
+	renewal, _ := json.Marshal(map[string]int64{"expires_at": original.Expires + 5, "version": original.Version})
+	call("POST", ephemeral+"/renew", "", renewal, 200)
+	shutdown()
+	// No controller, reconciliation loop or database connection is running.
+	running := func() bool {
+		out, err := osexec.CommandContext(t.Context(), "docker", "ps", "--filter", "label=kitebox.id="+original.ID, "--format", "{{.ID}}").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(out) > 0
+	}
+	time.Sleep(time.Until(time.Unix(original.Expires+1, 0)))
+	if !running() {
+		t.Fatal("renewal did not reach the Runner")
+	}
+	time.Sleep(time.Until(time.Unix(original.Expires+6, 0)))
+	for range 20 {
+		if !running() {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if running() {
+		t.Fatal("expired workload survived controller outage")
+	}
+	t.Log("renewed container expired offline")
+	boot()
 	if wait(ephemeral, kitebox.Terminated).Reason != "expired" {
 		t.Fatal("not expired")
 	}

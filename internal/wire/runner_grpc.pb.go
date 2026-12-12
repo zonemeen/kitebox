@@ -35,7 +35,7 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type RunnerClient interface {
-	Check(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*Key, error)
+	Check(ctx context.Context, in *Lease, opts ...grpc.CallOption) (*CheckResult, error)
 	Start(ctx context.Context, in *Command, opts ...grpc.CallOption) (*Result, error)
 	Status(ctx context.Context, in *Key, opts ...grpc.CallOption) (*Result, error)
 	Cancel(ctx context.Context, in *Key, opts ...grpc.CallOption) (*Result, error)
@@ -56,9 +56,9 @@ func NewRunnerClient(cc grpc.ClientConnInterface) RunnerClient {
 	return &runnerClient{cc}
 }
 
-func (c *runnerClient) Check(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*Key, error) {
+func (c *runnerClient) Check(ctx context.Context, in *Lease, opts ...grpc.CallOption) (*CheckResult, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(Key)
+	out := new(CheckResult)
 	err := c.cc.Invoke(ctx, Runner_Check_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
@@ -184,7 +184,7 @@ type Runner_PortClient = grpc.BidiStreamingClient[Chunk, Chunk]
 // All implementations must embed UnimplementedRunnerServer
 // for forward compatibility.
 type RunnerServer interface {
-	Check(context.Context, *Empty) (*Key, error)
+	Check(context.Context, *Lease) (*CheckResult, error)
 	Start(context.Context, *Command) (*Result, error)
 	Status(context.Context, *Key) (*Result, error)
 	Cancel(context.Context, *Key) (*Result, error)
@@ -205,7 +205,7 @@ type RunnerServer interface {
 // pointer dereference when methods are called.
 type UnimplementedRunnerServer struct{}
 
-func (UnimplementedRunnerServer) Check(context.Context, *Empty) (*Key, error) {
+func (UnimplementedRunnerServer) Check(context.Context, *Lease) (*CheckResult, error) {
 	return nil, status.Error(codes.Unimplemented, "method Check not implemented")
 }
 func (UnimplementedRunnerServer) Start(context.Context, *Command) (*Result, error) {
@@ -257,7 +257,7 @@ func RegisterRunnerServer(s grpc.ServiceRegistrar, srv RunnerServer) {
 }
 
 func _Runner_Check_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(Empty)
+	in := new(Lease)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
@@ -269,7 +269,7 @@ func _Runner_Check_Handler(srv interface{}, ctx context.Context, dec func(interf
 		FullMethod: Runner_Check_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(RunnerServer).Check(ctx, req.(*Empty))
+		return srv.(RunnerServer).Check(ctx, req.(*Lease))
 	}
 	return interceptor(ctx, in, info, handler)
 }

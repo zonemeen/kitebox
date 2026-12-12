@@ -54,23 +54,28 @@ type CreateRequest struct {
 	Workspace string `json:"workspace,omitempty"`
 }
 
+type Health = wire.Health
+
 type Sandbox struct {
-	ID          string `json:"id"`
-	Profile     string `json:"profile"`
-	Ports       []int  `json:"ports,omitempty"`
-	Workspace   string `json:"workspace,omitempty"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
-	State       string `json:"state"`
-	Reason      string `json:"reason,omitempty"`
-	Created     int64  `json:"created_at"`
-	Expires     int64  `json:"expires_at"`
-	Version     int64  `json:"version"`
+	Health      *Health `json:"health,omitempty"`
+	ID          string  `json:"id"`
+	Profile     string  `json:"profile"`
+	Ports       []int   `json:"ports,omitempty"`
+	Workspace   string  `json:"workspace,omitempty"`
+	WorkspaceID string  `json:"workspace_id,omitempty"`
+	State       string  `json:"state"`
+	Reason      string  `json:"reason,omitempty"`
+	Created     int64   `json:"created_at"`
+	Expires     int64   `json:"expires_at"`
+	Version     int64   `json:"version"`
 }
 
-// Instance is immutable for a sandbox ID. A fresh environment always gets a
+// A sandbox ID binds one instance and profile. A fresh environment always gets a
 // fresh ID, even if the caller retains and reattaches a workspace.
 type Instance struct {
 	ID, UID, Volume string
+	Expires         int64
+	leaseKey        string
 	CreateVolume    bool // Only allowed before the first successful attachment.
 	Profile         Profile
 }
@@ -239,7 +244,7 @@ func (m *Manager) step(ctx context.Context, id string) error {
 			state = Terminated
 		}
 	} else {
-		if state == Provisioning || state == Unavailable {
+		if (state == Provisioning || state == Unavailable) && reason != "service_starting" && reason != "service_unhealthy" {
 			if b.instance.Volume != "" && b.instance.UID == "" {
 				err = m.db.QueryRowContext(ctx, "SELECT NOT initialized FROM workspaces WHERE volume=$1 AND owner=$2", b.instance.Volume, id).Scan(&b.instance.CreateVolume)
 				if err != nil {
@@ -252,32 +257,35 @@ func (m *Manager) step(ctx context.Context, id string) error {
 				b.instance.UID = uid
 			}
 		}
-		var c wire.RunnerClient
+		var resp *wire.CheckResult
 		if err == nil {
-			c, err = m.client(ctx, b.instance)
-		}
-		if err == nil {
-			probe, stop := context.WithTimeout(ctx, 3*time.Second)
-			var resp *wire.Key
-			resp, err = c.Check(probe, &wire.Empty{}, grpc.WaitForReady(true))
-			stop()
-			if err == nil && resp.Id != b.ID {
-				err = ErrGone
-			}
+			resp, err = m.check(ctx, b.instance)
 		}
 		switch {
 		case err == nil:
-			state, delay = Ready, 10
-			m.collect(ctx, b.instance)
+			last := b.Health.GetCheckedAt()
+			state, reason, delay = b.observe(resp.Health)
+			// A faster service probe must not poll every execution every second.
+			if state == Ready && (b.State != Ready || resp.Health == nil || last/10 != b.Health.CheckedAt/10) {
+				m.collect(ctx, b.instance)
+			}
 		case errors.Is(err, ErrGone):
 			state, reason = Terminating, "instance_lost"
 		case errors.Is(err, ErrWorkspaceMissing):
 			state, reason = Terminating, "workspace_missing"
 		case state == Provisioning && now-b.Created >= 120:
 			state, reason = Terminating, "startup_timeout"
-		case state != Provisioning:
-			state = Unavailable
+		case state == Provisioning && errors.Is(err, ErrPending):
+			reason = ""
+		default:
+			if state != Provisioning {
+				state = Unavailable
+			}
+			reason = "runner_unavailable"
 			m.disconnect(id)
+		}
+		if time.Now().Unix() >= b.Expires {
+			state, reason, delay = Terminating, "expired", 0
 		}
 	}
 	if err != nil && !errors.Is(err, ErrPending) && !errors.Is(err, ErrGone) {

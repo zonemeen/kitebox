@@ -87,7 +87,10 @@ func TestDesktop(t *testing.T) {
 	defer func() { stop(); <-done; <-done }()
 	tenant := kitebox.Tenant{Name: "test", Limit: 1, WorkspaceLimit: 1, Profiles: map[string]kitebox.Profile{"demo": {
 		Image:     "redis:7@sha256:2e3eb11462c4e3759e6972678dd051d150ff54b1e60714b3c33b701260172a90",
-		CPUMillis: 200, MemoryMiB: 128, DiskMiB: 64}}}
+		CPUMillis: 200, MemoryMiB: 128, DiskMiB: 64,
+		Services: []kitebox.Service{{Name: "cache", Port: 6379, RestartLimit: 1,
+			Argv: []string{"redis-server", "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", "/tmp"}}},
+	}}}
 	request := kitebox.CreateRequest{Profile: "demo", TTL: 180, Workspace: "test"}
 	var workspaceID string
 	for cycle := range 2 {
@@ -122,6 +125,10 @@ func TestDesktop(t *testing.T) {
 			t.Fatalf("got %v waiting for %s", box, state)
 		}
 		wait(kitebox.Ready)
+		if box.Health == nil || len(box.Health.Services) != 1 || box.Health.Services[0].State != "ready" || box.Health.Services[0].StartupMs == nil {
+			t.Fatalf("missing service status: %v", box.Health)
+		}
+		t.Log("ready", box.Health)
 		if _, err = b.Renew(ctx, "test", box.ID, box.Expires+10, box.Version); err != nil {
 			t.Fatal(err)
 		}
@@ -152,6 +159,25 @@ func TestDesktop(t *testing.T) {
 		}
 		if run.ExitCode == nil || *run.ExitCode != 0 {
 			t.Fatalf("unexpected execution %+v", run)
+		}
+		if cycle == 0 {
+			if _, err = a.Start(ctx, "test", box.ID, "restart", kitebox.Command{Argv: []string{"redis-cli", "shutdown", "nosave"}, Timeout: 5}); err != nil {
+				t.Fatal(err)
+			}
+			for range 40 {
+				box, err = b.Get(ctx, "test", box.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if box.State == kitebox.Ready && box.Health.Services[0].GetRestarts() == 1 {
+					break
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+			if box.State != kitebox.Ready || box.Health.Services[0].GetRestarts() != 1 {
+				t.Fatal("no recovery", box.State, box.Health)
+			}
+			t.Log("recovered", box.Health)
 		}
 		if err = b.Delete(ctx, "test", box.ID); err != nil {
 			t.Fatal(err)

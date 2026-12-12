@@ -254,7 +254,7 @@ func (r *Runtime) manifest(i kitebox.Instance) *v1.Pod {
 		bin = "/kitebox/kitebox-runner"
 	}
 	resources := v1.ResourceList{v1.ResourceCPU: *resource.NewMilliQuantity(int64(p.CPUMillis), resource.DecimalSI), v1.ResourceMemory: mb(p.MemoryMiB), v1.ResourceEphemeralStorage: mb(p.DiskMiB + p.TmpMiB + 32)}
-	args := p.RunnerArgs("tls", i.ID)
+	args := i.RunnerArgs("tls")
 	for n, arg := range args {
 		args[n] = strings.ReplaceAll(arg, "$", "$$") // Keep profile values literal during kubelet expansion.
 	}

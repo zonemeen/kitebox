@@ -98,6 +98,16 @@ func initSchema(db *sql.DB, pg bool) error {
 			return err
 		}
 	}
+	if !slices.Contains(columns, "lease_key") {
+		if _, err = tx.Exec("ALTER TABLE boxes ADD COLUMN lease_key TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	if !slices.Contains(columns, "health") {
+		if _, err = tx.Exec("ALTER TABLE boxes ADD COLUMN health TEXT NOT NULL DEFAULT 'null'"); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -107,20 +117,24 @@ type record struct {
 	instance                   Instance
 }
 
-const fields = "id,profile,workspace,state,reason,created,expires,version,tenant,digest,uid,volume,spec,claim_token"
+const fields = "id,profile,workspace,state,reason,created,expires,version,tenant,digest,uid,volume,spec,claim_token,health,lease_key"
 
 type row interface{ Scan(...any) error }
 
 func scan(r row) (record, error) {
 	var b record
-	var raw string
-	err := r.Scan(&b.ID, &b.Profile, &b.Workspace, &b.State, &b.Reason, &b.Created, &b.Expires, &b.Version, &b.tenant, &b.digest, &b.instance.UID, &b.WorkspaceID, &raw, &b.claimToken)
+	var raw, health string
+	err := r.Scan(&b.ID, &b.Profile, &b.Workspace, &b.State, &b.Reason, &b.Created, &b.Expires, &b.Version, &b.tenant, &b.digest, &b.instance.UID, &b.WorkspaceID, &raw, &b.claimToken, &health, &b.instance.leaseKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return b, ErrMissing
 	}
 	if err != nil {
 		return b, err
 	}
+	if err = json.Unmarshal([]byte(health), &b.Health); err != nil {
+		return b, err
+	}
+	b.instance.Expires = b.Expires
 	b.instance.ID = b.ID
 	b.instance.Volume = b.WorkspaceID
 	err = json.Unmarshal([]byte(raw), &b.instance.Profile)
@@ -201,8 +215,8 @@ func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateReq
 		}
 	}
 	spec, _ := json.Marshal(profile)
-	_, err = tx.Exec(`INSERT INTO boxes (id,tenant,idem,digest,profile,spec,workspace,volume,state,created,expires)
-	VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, s.ID, t.Name, key, hash(in), in.Profile, string(spec), in.Workspace, s.WorkspaceID, s.State, now, s.Expires)
+	_, err = tx.Exec(`INSERT INTO boxes (id,tenant,idem,digest,profile,spec,workspace,volume,state,created,expires,lease_key)
+	VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, s.ID, t.Name, key, hash(in), in.Profile, string(spec), in.Workspace, s.WorkspaceID, s.State, now, s.Expires, newID())
 	if err != nil {
 		return zero, err
 	}
@@ -265,18 +279,28 @@ func (m *Manager) Renew(ctx context.Context, tenant, id string, expires, version
 	if expires > b.Created+int64(MaxLife.Seconds()) || expires < b.Expires {
 		return Sandbox{}, ErrInvalid
 	}
-	if expires == b.Expires {
-		return b.Sandbox, nil
+	if expires != b.Expires {
+		if _, err = tx.ExecContext(ctx, "UPDATE boxes SET expires=$1,version=version+1,due=0 WHERE id=$2", expires, id); err != nil {
+			return Sandbox{}, err
+		}
+		if err = audit(tx, tenant, id, "renew"); err != nil {
+			return Sandbox{}, err
+		}
+		b.Expires, b.instance.Expires = expires, expires
+		b.Version++
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE boxes SET expires=$1,version=version+1 WHERE id=$2", expires, id); err != nil {
+	if err = tx.Commit(); err != nil {
 		return Sandbox{}, err
 	}
-	if err = audit(tx, tenant, id, "renew"); err != nil {
-		return Sandbox{}, err
+	// Only sign committed deadlines. A missed acknowledgement is retried by
+	// reconciliation and by an idempotent renewal with the current version.
+	if b.instance.leaseKey != "" && b.instance.UID != "" {
+		if _, err = m.check(context.WithoutCancel(ctx), b.instance); err != nil {
+			m.signal()
+			return Sandbox{}, ErrUnavailable
+		}
 	}
-	b.Expires = expires
-	b.Version++
-	return b.Sandbox, tx.Commit()
+	return b.Sandbox, nil
 }
 
 func (m *Manager) Delete(ctx context.Context, tenant, id string) error {
@@ -315,8 +339,12 @@ func (m *Manager) finish(b record, state, reason string, delay int64) error {
 	if state != b.State {
 		next++
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE boxes SET state=$1,reason=$2,uid=$3,version=$4,due=$5,claimed=0,claim_token=''
-	WHERE id=$6 AND version=$7 AND claim_token=$8`, state, reason, b.instance.UID, next, time.Now().Unix()+delay, b.ID, b.Version, b.claimToken)
+	health, err := json.Marshal(b.Health)
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE boxes SET state=$1,reason=$2,uid=$3,version=$4,due=$5,health=$9,claimed=0,claim_token=''
+	WHERE id=$6 AND version=$7 AND claim_token=$8`, state, reason, b.instance.UID, next, time.Now().Unix()+delay, b.ID, b.Version, b.claimToken, string(health))
 	if err != nil {
 		return err
 	}

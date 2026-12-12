@@ -1,13 +1,20 @@
 package kitebox
 
 import (
+	"crypto/ed25519"
+	"encoding/json"
 	"io/fs"
 	"maps"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/zonemeen/kitebox/internal/wire"
 )
+
+type Service = wire.Service
 
 // Profiles are operator-defined and snapshotted at creation. Never put secrets in Env.
 type Profile struct {
@@ -18,6 +25,7 @@ type Profile struct {
 	RuntimeClass   string            `json:"runtime_class,omitempty"`
 	Network        string            `json:"network,omitempty"`
 	Ports          []int             `json:"ports,omitempty"`
+	Services       []Service         `json:"services,omitempty"`
 	WorkDir        string            `json:"work_dir,omitempty"`
 	UID            int               `json:"uid,omitempty"`
 	GID            int               `json:"gid,omitempty"`
@@ -73,8 +81,29 @@ func (p Profile) valid() bool {
 		return false
 	}
 	for i, port := range p.Ports {
-		if port < 1024 || port > 65535 || port == 8443 || slices.Contains(p.Ports[:i], port) {
+		if !wire.ServicePort(port) || slices.Contains(p.Ports[:i], port) {
 			return false
+		}
+	}
+	for i, svc := range p.Services {
+		if !name.MatchString(svc.Name) || !wire.ServicePort(svc.Port) || len(svc.Argv) == 0 || svc.Argv[0] == "" ||
+			svc.StartupSeconds < 0 || svc.StartupSeconds > 120 || svc.RestartLimit < 0 || svc.RestartLimit > 10 {
+			return false
+		}
+		for _, arg := range svc.Argv {
+			if strings.ContainsRune(arg, 0) {
+				return false
+			}
+		}
+		if svc.HTTPPath != "" {
+			if _, err := url.ParseRequestURI(svc.HTTPPath); err != nil || !strings.HasPrefix(svc.HTTPPath, "/") || strings.HasPrefix(svc.HTTPPath, "//") {
+				return false
+			}
+		}
+		for _, prev := range p.Services[:i] {
+			if prev.Name == svc.Name || prev.Port == svc.Port {
+				return false
+			}
 		}
 	}
 	for k, v := range p.Env {
@@ -109,7 +138,21 @@ func (p Profile) valid() bool {
 
 // RunnerArgs carries only explicit workload variables, not the controller environment.
 func (p Profile) RunnerArgs(mode, id string) []string {
-	args := []string{mode, id, p.WorkDir}
+	return (Instance{ID: id, Profile: p}).RunnerArgs(mode)
+}
+
+func (i Instance) RunnerArgs(mode string) []string {
+	p := i.Profile.WithDefaults()
+	args := []string{mode, i.ID, p.WorkDir}
+	options := wire.Launch{Services: p.Services}
+	if i.leaseKey != "" {
+		options.ExpiresAt = i.Expires
+		options.VerifyKey = i.signer().Public().(ed25519.PublicKey)
+	}
+	if len(options.Services) > 0 || options.ExpiresAt > 0 {
+		raw, _ := json.Marshal(options)
+		args = append(args, "--launch="+string(raw))
+	}
 	for _, k := range slices.Sorted(maps.Keys(p.Env)) {
 		args = append(args, k+"="+p.Env[k])
 	}

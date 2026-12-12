@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -93,12 +94,18 @@ func (m *Manager) Handler(auth Authenticate) http.Handler {
 		}
 		w.WriteHeader(200)
 	})
-	route("GET /metrics", control, func(w http.ResponseWriter, _ *http.Request, _ Tenant) error {
+	route("GET /metrics", control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		for _, n := range []int{2, 4, 5} {
-			fmt.Fprintf(w, "kitebox_requests_total{class=\"%dxx\"} %d\n", n, counts[n].Load())
+		// Release the database cursor before waiting on the HTTP client.
+		var out strings.Builder
+		if err := m.metrics(r.Context(), t.Name, &out); err != nil {
+			return err
 		}
-		return nil
+		for _, n := range []int{2, 4, 5} {
+			fmt.Fprintf(&out, "kitebox_requests_total{class=\"%dxx\"} %d\n", n, counts[n].Load())
+		}
+		_, err := io.WriteString(w, out.String())
+		return err
 	})
 	route("POST /v1/sandboxes", control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
 		var in CreateRequest
