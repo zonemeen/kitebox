@@ -58,7 +58,7 @@ func (s *Server) Start(_ context.Context, req *wire.Command) (*wire.Result, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if j := s.jobs[req.Id]; j != nil {
-		if !proto.Equal(j.command, req) {
+		if j.command != nil && !proto.Equal(j.command, req) {
 			return nil, status.Error(codes.AlreadyExists, "execution conflict")
 		}
 		return j.snapshot(), nil
@@ -167,11 +167,24 @@ func (s *Server) Status(_ context.Context, r *wire.Key) (*wire.Result, error) {
 }
 
 func (s *Server) Cancel(_ context.Context, r *wire.Key) (*wire.Result, error) {
-	j, err := s.lookup(r.Id)
-	if err != nil {
-		return nil, err
+	if r.Id == "" {
+		return nil, status.Error(codes.InvalidArgument, "missing execution id")
 	}
-	j.cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j := s.jobs[r.Id]
+	if j == nil {
+		// The manager has recorded this ID, but Cancel can arrive before Start.
+		// Reserve the result under the same lock and budget used for admission.
+		if len(s.jobs) >= maxJobs {
+			return nil, status.Error(codes.ResourceExhausted, "execution budget exhausted")
+		}
+		j = &job{result: &wire.Result{Id: r.Id, State: "canceled"}, changed: make(chan struct{})}
+		j.append(&wire.Event{Stream: "result", Result: j.result})
+		s.jobs[r.Id] = j
+	} else if j.cancel != nil {
+		j.cancel()
+	}
 	return j.snapshot(), nil
 }
 

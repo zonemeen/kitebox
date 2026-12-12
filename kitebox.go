@@ -21,13 +21,15 @@ import (
 )
 
 var (
-	ErrConflict    = errors.New("operation conflicts with existing state")
-	ErrInvalid     = errors.New("invalid request")
-	ErrQuota       = errors.New("quota exceeded")
-	ErrMissing     = errors.New("not found")
-	ErrGone        = errors.New("runtime instance is gone")
-	ErrPending     = errors.New("instance not ready")
-	ErrUnavailable = errors.New("runtime unavailable")
+	ErrConflict         = errors.New("operation conflicts with existing state")
+	ErrInvalid          = errors.New("invalid request")
+	ErrQuota            = errors.New("quota exceeded")
+	ErrMissing          = errors.New("not found")
+	ErrGone             = errors.New("runtime instance is gone")
+	ErrWorkspaceMissing = errors.New("workspace storage is missing")
+	ErrWorkspaceChanged = errors.New("workspace was replaced")
+	ErrPending          = errors.New("instance not ready")
+	ErrUnavailable      = errors.New("runtime unavailable")
 )
 
 const (
@@ -61,20 +63,22 @@ type CreateRequest struct {
 }
 
 type Sandbox struct {
-	ID        string `json:"id"`
-	Profile   string `json:"profile"`
-	Workspace string `json:"workspace,omitempty"`
-	State     string `json:"state"`
-	Reason    string `json:"reason,omitempty"`
-	Created   int64  `json:"created_at"`
-	Expires   int64  `json:"expires_at"`
-	Version   int64  `json:"version"`
+	ID          string `json:"id"`
+	Profile     string `json:"profile"`
+	Workspace   string `json:"workspace,omitempty"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	State       string `json:"state"`
+	Reason      string `json:"reason,omitempty"`
+	Created     int64  `json:"created_at"`
+	Expires     int64  `json:"expires_at"`
+	Version     int64  `json:"version"`
 }
 
 // Instance is immutable for a sandbox ID. A fresh environment always gets a
 // fresh ID, even if the caller retains and reattaches a workspace.
 type Instance struct {
 	ID, UID, Volume string
+	CreateVolume    bool // Only allowed before the first successful attachment.
 	Profile         Profile
 }
 
@@ -132,8 +136,8 @@ func (m *Manager) signal() {
 	}
 }
 
-// Run performs work outside SQL transactions. Any replica may resume an
-// expired claim. The version check prevents late results overwriting a delete.
+// Run performs runtime work outside transactions. Each claim fences old
+// workers independently of the public version used for lifecycle changes.
 func (m *Manager) Run(ctx context.Context) {
 	defer func() {
 		m.mu.Lock()
@@ -204,7 +208,8 @@ func (m *Manager) step(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	now := time.Now().Unix()
-	b, err := scan(m.db.QueryRowContext(ctx, `UPDATE boxes SET claimed=$1 WHERE id=$2 AND claimed<=$3 AND due<=$3 AND state<>'Terminated' RETURNING `+fields, now+20, id, now))
+	b, err := scan(m.db.QueryRowContext(ctx, `UPDATE boxes SET claimed=$1,claim_token=$2
+	WHERE id=$3 AND claimed<=$4 AND due<=$4 AND state<>'Terminated' RETURNING `+fields, now+20, newID(), id, now))
 	if errors.Is(err, ErrMissing) {
 		return nil
 	}
@@ -221,6 +226,12 @@ func (m *Manager) step(ctx context.Context, id string) error {
 		}
 	} else {
 		if state == Provisioning || state == Unavailable {
+			if b.instance.Volume != "" && b.instance.UID == "" {
+				err = m.db.QueryRowContext(ctx, "SELECT NOT initialized FROM workspaces WHERE volume=$1 AND owner=$2", b.instance.Volume, id).Scan(&b.instance.CreateVolume)
+				if err != nil {
+					return err
+				}
+			}
 			var uid string
 			uid, err = m.rt.Ensure(ctx, b.instance)
 			if uid != "" {
@@ -246,6 +257,8 @@ func (m *Manager) step(ctx context.Context, id string) error {
 			m.collect(ctx, id, c)
 		case errors.Is(err, ErrGone):
 			state, reason = Terminating, "instance_lost"
+		case errors.Is(err, ErrWorkspaceMissing):
+			state, reason = Terminating, "workspace_missing"
 		case state == Provisioning && now-b.Created >= 120:
 			state, reason = Terminating, "startup_timeout"
 		case state != Provisioning:

@@ -182,6 +182,9 @@ func (r *Runtime) ensureVolume(ctx context.Context, i kitebox.Instance) error {
 	name := "kb-" + i.Volume
 	v, err := r.pvcs.Get(ctx, name, meta.GetOptions{})
 	if apierrors.IsNotFound(err) {
+		if !i.CreateVolume {
+			return kitebox.ErrWorkspaceMissing
+		}
 		v, err = r.pvcs.Create(ctx, &v1.PersistentVolumeClaim{
 			ObjectMeta: meta.ObjectMeta{Name: name, Labels: map[string]string{label: i.Volume}},
 			Spec: v1.PersistentVolumeClaimSpec{StorageClassName: &r.storageClass, AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
@@ -192,7 +195,7 @@ func (r *Runtime) ensureVolume(ctx context.Context, i kitebox.Instance) error {
 		return err
 	}
 	if v.Labels[label] != i.Volume || v.DeletionTimestamp != nil {
-		return kitebox.ErrConflict
+		return kitebox.ErrWorkspaceMissing
 	}
 	return nil
 }

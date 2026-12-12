@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,8 @@ import (
 // Authenticate returns the server-authorized tenant, never a client-selected tenant ID.
 type Authenticate func(*http.Request) (Tenant, bool)
 type handler func(http.ResponseWriter, *http.Request, Tenant) error
+
+var workspaceTag = regexp.MustCompile(`^"[0-9a-f]{32}"$`)
 
 func (m *Manager) Handler(auth Authenticate) http.Handler {
 	mux := http.NewServeMux()
@@ -153,7 +156,15 @@ func (m *Manager) Handler(auth Authenticate) http.Handler {
 		return reply(w, 200, b)
 	})
 	route("DELETE /v1/workspaces/{name}", control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
-		return m.Release(r.Context(), t.Name, r.PathValue("name"))
+		tags := r.Header.Values("If-Match")
+		if len(tags) == 0 {
+			return reply(w, http.StatusPreconditionRequired, map[string]string{"error": "workspace_id_required"})
+		}
+		tag := tags[0]
+		if len(tags) != 1 || !workspaceTag.MatchString(tag) {
+			return ErrInvalid
+		}
+		return m.Release(r.Context(), t.Name, r.PathValue("name"), tag[1:len(tag)-1])
 	})
 	route("POST "+box+"/executions", control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
 		var in Command
@@ -344,6 +355,8 @@ func httpError(err error) (int, string) {
 		return 404, "not_found"
 	case errors.Is(err, ErrConflict) || code == codes.AlreadyExists:
 		return 409, "conflict"
+	case errors.Is(err, ErrWorkspaceChanged):
+		return http.StatusPreconditionFailed, "workspace_changed"
 	case errors.Is(err, ErrQuota) || code == codes.ResourceExhausted:
 		return 429, "quota_exceeded"
 	case errors.Is(err, ErrPending):

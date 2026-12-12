@@ -55,13 +55,19 @@ func TestDocker(t *testing.T) {
 	}
 	boot()
 	defer func() { shutdown() }()
-	call := func(method, path, idem string, body []byte, expect int) []byte {
+	call := func(method, path, key string, body []byte, expect int) []byte {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, server.URL+"/v1/"+path, bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Idempotency-Key", idem)
+		if key != "" {
+			if strings.HasPrefix(path, "workspaces/") {
+				req.Header.Set("If-Match", `"`+key+`"`)
+			} else {
+				req.Header.Set("Idempotency-Key", key)
+			}
+		}
 		res, err := server.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -96,19 +102,18 @@ func TestDocker(t *testing.T) {
 			cancel()
 		}
 	}()
-	start := func(key string, req string) string {
+	create := func(key string, req string) string {
 		var box kitebox.Sandbox
 		if err := json.Unmarshal(call("POST", "sandboxes", key, []byte(req), 202), &box); err != nil {
 			t.Fatal(err)
 		}
 		boxes = append(boxes, box.ID)
-		path := "sandboxes/" + box.ID
-		wait(path, kitebox.Ready)
-		return path
+		return "sandboxes/" + box.ID
 	}
 	const spec = `{"profile":"python","workspace":"saved","ttl_seconds":120}`
-	path := start("a", spec)
-	call("DELETE", "workspaces/saved", "", nil, 409)
+	path := create("a", spec)
+	workspaceID := wait(path, kitebox.Ready).WorkspaceID
+	call("DELETE", "workspaces/saved", workspaceID, nil, 409)
 	payload := bytes.Repeat([]byte{0, 255, 1, 2}, 1<<20)
 	begin := time.Now()
 	call("PUT", path+"/files?path=sub/data", "", payload, 204)
@@ -150,15 +155,43 @@ func TestDocker(t *testing.T) {
 	}
 	call("DELETE", path, "", nil, 202)
 	wait(path, kitebox.Terminated)
-	path = start("b", spec)
+	path = create("b", spec)
+	if wait(path, kitebox.Ready).WorkspaceID != workspaceID {
+		t.Fatal("workspace identity changed")
+	}
 	if !bytes.Equal(call("GET", path+"/files?path=sub/data", "", nil, 200), payload) {
 		t.Fatal("workspace lost")
 	}
 	call("DELETE", path+"/files?path=sub/data", "", nil, 204)
 	call("DELETE", path, "", nil, 202)
 	wait(path, kitebox.Terminated)
-	call("DELETE", "workspaces/saved", "", nil, 204)
-	ephemeral := start("expire", `{"profile":"python","ttl_seconds":7}`)
+	// Remove only the disposable test volume, leaving its database record intact.
+	if err := rt.Release(t.Context(), workspaceID); err != nil {
+		t.Fatal(err)
+	}
+	if lost := wait(create("lost", spec), kitebox.Terminated); lost.Reason != "workspace_missing" {
+		t.Fatal("unexpected outcome after volume loss", lost)
+	}
+	for range 2 {
+		call("DELETE", "workspaces/saved", workspaceID, nil, 204)
+	}
+	path = create("replacement", spec)
+	replacement := wait(path, kitebox.Ready).WorkspaceID
+	call("PUT", path+"/files?path=marker", "", []byte("new"), 204)
+	call("DELETE", path, "", nil, 202)
+	wait(path, kitebox.Terminated)
+	call("DELETE", "workspaces/saved", "", nil, 428)
+	call("DELETE", "workspaces/saved", workspaceID, nil, 412)
+	path = create("verify", spec)
+	wait(path, kitebox.Ready)
+	if string(call("GET", path+"/files?path=marker", "", nil, 200)) != "new" {
+		t.Fatal("stale delete removed replacement data")
+	}
+	call("DELETE", path, "", nil, 202)
+	wait(path, kitebox.Terminated)
+	call("DELETE", "workspaces/saved", replacement, nil, 204)
+	ephemeral := create("expire", `{"profile":"python","ttl_seconds":7}`)
+	wait(ephemeral, kitebox.Ready)
 	if wait(ephemeral, kitebox.Terminated).Reason != "expired" {
 		t.Fatal("not expired")
 	}

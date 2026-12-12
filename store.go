@@ -5,10 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 const schema = `
@@ -53,7 +54,7 @@ func Open(dsn string) (*sql.DB, error) {
 		db.SetMaxOpenConns(24)
 	}
 	if err == nil {
-		_, err = db.Exec(schema)
+		err = initSchema(db, pg)
 	}
 	if err != nil {
 		db.Close()
@@ -62,20 +63,57 @@ func Open(dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-type record struct {
-	Sandbox
-	tenant, digest string
-	instance       Instance
+// Upgrade the original schema atomically. Existing volumes are never treated
+// as new, even if their backing storage was lost before the upgrade.
+func initSchema(db *sql.DB, pg bool) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if pg {
+		if _, err = tx.Exec("SELECT pg_advisory_xact_lock(hashtext('kitebox.schema'))"); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(schema); err != nil {
+		return err
+	}
+	rows, err := tx.Query("SELECT * FROM boxes LIMIT 0")
+	if err != nil {
+		return err
+	}
+	columns, err := rows.Columns()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(columns, "claim_token") {
+		_, err = tx.Exec(`ALTER TABLE boxes ADD COLUMN claim_token TEXT NOT NULL DEFAULT '';
+		ALTER TABLE workspaces ADD COLUMN initialized BOOLEAN NOT NULL DEFAULT TRUE;
+		UPDATE runs SET state='unknown' WHERE state IN ('dispatching','running')
+		AND EXISTS (SELECT 1 FROM boxes WHERE boxes.id=runs.box AND boxes.state='Terminated');`)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-const fields = "id,profile,workspace,state,reason,created,expires,version,tenant,digest,uid,volume,spec"
+type record struct {
+	Sandbox
+	tenant, digest, claimToken string
+	instance                   Instance
+}
+
+const fields = "id,profile,workspace,state,reason,created,expires,version,tenant,digest,uid,volume,spec,claim_token"
 
 type row interface{ Scan(...any) error }
 
 func scan(r row) (record, error) {
 	var b record
 	var raw string
-	err := r.Scan(&b.ID, &b.Profile, &b.Workspace, &b.State, &b.Reason, &b.Created, &b.Expires, &b.Version, &b.tenant, &b.digest, &b.instance.UID, &b.instance.Volume, &raw)
+	err := r.Scan(&b.ID, &b.Profile, &b.Workspace, &b.State, &b.Reason, &b.Created, &b.Expires, &b.Version, &b.tenant, &b.digest, &b.instance.UID, &b.WorkspaceID, &raw, &b.claimToken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return b, ErrMissing
 	}
@@ -83,12 +121,26 @@ func scan(r row) (record, error) {
 		return b, err
 	}
 	b.instance.ID = b.ID
+	b.instance.Volume = b.WorkspaceID
 	return b, json.Unmarshal([]byte(raw), &b.instance.Profile)
 }
 
 func audit(tx *sql.Tx, tenant, id, action string) error {
 	_, err := tx.Exec("INSERT INTO audit VALUES ($1,$2,$3,$4)", tenant, id, action, time.Now().Unix())
 	return err
+}
+
+// SQLite serializes writes. PostgreSQL must lock the source row until the
+// execution is visible to a concurrent termination transaction.
+func (m *Manager) runInsert() string {
+	const insert = `INSERT INTO runs(id,box,idem,digest,state,created)
+	SELECT $1,id,$3,$4,'dispatching',$5 FROM boxes
+	WHERE id=$2 AND tenant=$6 AND state='Ready' AND expires>$5`
+	const replay = ` ON CONFLICT(box,idem) DO UPDATE SET idem=excluded.idem RETURNING id,digest,state,code`
+	if _, local := m.db.Driver().(*sqlite.Driver); local {
+		return insert + replay
+	}
+	return insert + " FOR UPDATE" + replay
 }
 
 func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateRequest) (Sandbox, error) {
@@ -126,7 +178,6 @@ func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateReq
 	}
 	now := time.Now().Unix()
 	s := Sandbox{ID: newID(), Profile: in.Profile, Workspace: in.Workspace, State: Provisioning, Created: now, Expires: now + int64(in.TTL), Version: 1}
-	volume := ""
 	if in.Workspace != "" {
 		if err = tx.QueryRow("SELECT COUNT(*) FROM workspaces WHERE tenant=$1 AND name<>$2", t.Name, in.Workspace).Scan(&n); err != nil {
 			return zero, err
@@ -134,8 +185,8 @@ func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateReq
 		if n >= t.WorkspaceLimit {
 			return zero, ErrQuota
 		}
-		err = tx.QueryRow(`INSERT INTO workspaces VALUES($1,$2,$3,$4)
-		ON CONFLICT(tenant,name) DO UPDATE SET owner=excluded.owner WHERE workspaces.owner='' RETURNING volume`, t.Name, in.Workspace, newID(), s.ID).Scan(&volume)
+		err = tx.QueryRow(`INSERT INTO workspaces(tenant,name,volume,owner,initialized) VALUES($1,$2,$3,$4,FALSE)
+		ON CONFLICT(tenant,name) DO UPDATE SET owner=excluded.owner WHERE workspaces.owner='' RETURNING volume`, t.Name, in.Workspace, newID(), s.ID).Scan(&s.WorkspaceID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return zero, ErrConflict
 		}
@@ -145,7 +196,7 @@ func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateReq
 	}
 	spec, _ := json.Marshal(profile)
 	_, err = tx.Exec(`INSERT INTO boxes (id,tenant,idem,digest,profile,spec,workspace,volume,state,created,expires)
-	VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, s.ID, t.Name, key, hash(in), in.Profile, string(spec), in.Workspace, volume, s.State, now, s.Expires)
+	VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, s.ID, t.Name, key, hash(in), in.Profile, string(spec), in.Workspace, s.WorkspaceID, s.State, now, s.Expires)
 	if err != nil {
 		return zero, err
 	}
@@ -242,7 +293,9 @@ func (m *Manager) Delete(ctx context.Context, tenant, id string) error {
 }
 
 func (m *Manager) finish(b record, state, reason string, delay int64) error {
-	tx, err := m.db.Begin()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -251,18 +304,25 @@ func (m *Manager) finish(b record, state, reason string, delay int64) error {
 	if state != b.State {
 		next++
 	}
-	res, err := tx.Exec(`UPDATE boxes SET state=$1,reason=$2,uid=$3,version=$4,due=$5,claimed=0 WHERE id=$6 AND version=$7`, state, reason, b.instance.UID, next, time.Now().Unix()+delay, b.ID, b.Version)
+	res, err := tx.ExecContext(ctx, `UPDATE boxes SET state=$1,reason=$2,uid=$3,version=$4,due=$5,claimed=0,claim_token=''
+	WHERE id=$6 AND version=$7 AND claim_token=$8`, state, reason, b.instance.UID, next, time.Now().Unix()+delay, b.ID, b.Version, b.claimToken)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		_, err = tx.Exec("UPDATE boxes SET claimed=0 WHERE id=$1", b.ID)
+		// A concurrent renew/delete may change the version. Only release our own claim.
+		_, err = tx.ExecContext(ctx, "UPDATE boxes SET claimed=0,claim_token='' WHERE id=$1 AND claim_token=$2", b.ID, b.claimToken)
 		if err != nil {
 			return err
 		}
 	} else if state != b.State {
 		if err = audit(tx, b.tenant, b.ID, state); err != nil {
 			return err
+		}
+		if state == Ready && b.State == Provisioning && b.WorkspaceID != "" {
+			if _, err = tx.Exec("UPDATE workspaces SET initialized=TRUE WHERE volume=$1 AND owner=$2", b.WorkspaceID, b.ID); err != nil {
+				return err
+			}
 		}
 		if state == Terminated {
 			if _, err = tx.Exec("UPDATE workspaces SET owner='' WHERE owner=$1", b.ID); err != nil {
@@ -276,21 +336,30 @@ func (m *Manager) finish(b record, state, reason string, delay int64) error {
 	return tx.Commit()
 }
 
-func (m *Manager) Release(ctx context.Context, tenant, workspace string) error {
-	var vol string
-	err := m.db.QueryRowContext(ctx, `UPDATE workspaces SET owner='deleting' WHERE tenant=$1 AND name=$2 AND owner IN ('','deleting') RETURNING volume`, tenant, workspace).Scan(&vol)
-	if errors.Is(err, sql.ErrNoRows) {
-		var exists int
-		if err = m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM workspaces WHERE tenant=$1 AND name=$2", tenant, workspace).Scan(&exists); err != nil {
-			return err
-		}
-		if exists > 0 {
-			return ErrConflict
-		}
-		return nil
+func (m *Manager) Release(ctx context.Context, tenant, workspace, vol string) error {
+	if vol == "" {
+		return ErrInvalid
 	}
+	res, err := m.db.ExecContext(ctx, `UPDATE workspaces SET owner='deleting'
+	WHERE tenant=$1 AND name=$2 AND volume=$3 AND owner IN ('','deleting')`, tenant, workspace, vol)
 	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		var current string
+		err = m.db.QueryRowContext(ctx, "SELECT volume FROM workspaces WHERE tenant=$1 AND name=$2", tenant, workspace).Scan(&current)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current != vol {
+			return ErrWorkspaceChanged
+		}
+		return ErrConflict
 	}
 	if err = m.rt.Release(ctx, vol); err != nil {
 		return err

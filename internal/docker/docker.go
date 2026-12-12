@@ -62,6 +62,19 @@ func (d Runtime) inspect(ctx context.Context, i kitebox.Instance) (string, error
 }
 
 func (d Runtime) Ensure(ctx context.Context, i kitebox.Instance) (string, error) {
+	uid, err := d.ensureContainer(ctx, i)
+	// Docker can auto-create a missing named volume when mounting it. Verify
+	// its label once the running container pins the mount, including on retry.
+	if err == nil && i.Volume != "" {
+		err = d.checkVolume(ctx, i.Volume)
+		if errors.Is(err, kitebox.ErrGone) || errors.Is(err, kitebox.ErrConflict) {
+			err = kitebox.ErrWorkspaceMissing
+		}
+	}
+	return uid, err
+}
+
+func (d Runtime) ensureContainer(ctx context.Context, i kitebox.Instance) (string, error) {
 	uid, err := d.inspect(ctx, i)
 	if !errors.Is(err, kitebox.ErrGone) || i.UID != "" {
 		return uid, err
@@ -82,15 +95,18 @@ func (d Runtime) Ensure(ctx context.Context, i kitebox.Instance) (string, error)
 	args := append([]string{}, base...)
 	if i.Volume != "" {
 		v := "kitebox-" + i.Volume
-		label, err := d.do(ctx, "volume", "inspect", "--format", `{{index .Labels "kitebox.volume"}}`, v)
+		err := d.checkVolume(ctx, i.Volume)
 		if errors.Is(err, kitebox.ErrGone) {
+			if !i.CreateVolume {
+				return "", kitebox.ErrWorkspaceMissing
+			}
 			if _, err = d.do(ctx, "volume", "create", "--label", "kitebox.volume="+i.Volume, v); err != nil {
 				return "", err
 			}
+		} else if errors.Is(err, kitebox.ErrConflict) {
+			return "", kitebox.ErrWorkspaceMissing
 		} else if err != nil {
 			return "", err
-		} else if label != i.Volume {
-			return "", kitebox.ErrConflict
 		}
 		mount := "type=volume,src=" + v + ",dst=/work,volume-nocopy"
 		init := append(base, "--cap-add=CHOWN", "--user=0", "--mount", mount, p.Image, "init-volume")
@@ -126,19 +142,23 @@ func (d Runtime) Destroy(ctx context.Context, i kitebox.Instance) error {
 	return kitebox.ErrPending
 }
 
+func (d Runtime) checkVolume(ctx context.Context, vol string) error {
+	label, err := d.do(ctx, "volume", "inspect", "--format", `{{if .Labels}}{{index .Labels "kitebox.volume"}}{{end}}`, "kitebox-"+vol)
+	if err == nil && label != vol {
+		return kitebox.ErrConflict
+	}
+	return err
+}
+
 func (d Runtime) Release(ctx context.Context, vol string) error {
-	v := "kitebox-" + vol
-	label, err := d.do(ctx, "volume", "inspect", "--format", `{{index .Labels "kitebox.volume"}}`, v)
+	err := d.checkVolume(ctx, vol)
 	if errors.Is(err, kitebox.ErrGone) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if label != vol {
-		return kitebox.ErrConflict
-	}
-	_, err = d.do(ctx, "volume", "rm", v)
+	_, err = d.do(ctx, "volume", "rm", "kitebox-"+vol)
 	return err
 }
 

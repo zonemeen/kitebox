@@ -103,7 +103,7 @@ paths:
         default: {$ref: '#/components/responses/Error'}
     delete:
       operationId: cancelExecution
-      description: 发送取消，进程实际退出后状态变为 canceled
+      description: 取消先于启动到达时阻止该执行启动。运行中的命令以最后查询到的终态为准。旧 Runner 尚未接收执行时返回 409 pending，可重试取消。
       responses:
         '200': {$ref: '#/components/responses/Execution'}
         default: {$ref: '#/components/responses/Error'}
@@ -178,9 +178,16 @@ paths:
       operationId: releaseWorkspace
       parameters:
         - {name: name, in: path, required: true, schema: {type: string}}
+        - name: If-Match
+          in: header
+          required: true
+          description: 双引号包裹的 workspace_id。重试时必须保留原值。
+          schema: {type: string, pattern: '^"[0-9a-f]{32}"$'}
       responses:
         '204': {description: 已确认卷不存在}
-        '409': {description: 工作区仍占用或正在释放，pending 时用相同路径重试}
+        '409': {description: 工作区仍占用或正在释放，pending 时用相同路径和原 If-Match 重试}
+        '412': {description: 同名工作区已重建，停止重试}
+        '428': {description: 未提供 If-Match}
         default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
@@ -222,8 +229,9 @@ components:
         id: {type: string}
         profile: {type: string}
         workspace: {type: string}
+        workspace_id: {type: string, pattern: '^[0-9a-f]{32}$', description: 保留工作区的唯一标识，重新挂载时保持不变}
         state: {enum: [Provisioning, Ready, Unavailable, Terminating, Terminated]}
-        reason: {type: string}
+        reason: {type: string, description: workspace_missing 表示已有工作区的存储缺失或不匹配}
         version: {type: integer}
         created_at: {type: integer, format: int64}
         expires_at: {type: integer, format: int64}

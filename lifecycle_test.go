@@ -2,6 +2,7 @@ package kitebox
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,6 +12,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func testTenant() Tenant {
@@ -60,10 +64,14 @@ func TestAdmission(t *testing.T) {
 			t.Fatal("duplicate environment")
 		}
 	}
-	if err := m.Release(ctx, "alpha", "cache"); !errors.Is(err, ErrConflict) {
+	original, err := m.Get(ctx, "alpha", id)
+	if err != nil || original.WorkspaceID == "" {
+		t.Fatal("missing workspace id", err)
+	}
+	if err := m.Release(ctx, "alpha", "cache", original.WorkspaceID); !errors.Is(err, ErrConflict) {
 		t.Fatalf("released mounted volume: %v", err)
 	}
-	_, err := m.Create(ctx, tenant, "two", in)
+	_, err = m.Create(ctx, tenant, "two", in)
 	if !errors.Is(err, ErrConflict) {
 		t.Fatal("workspace is not exclusive", err)
 	}
@@ -98,6 +106,107 @@ func TestAdmission(t *testing.T) {
 	var count int
 	if err = m.db.QueryRow("SELECT count(*) FROM audit WHERE action='create'").Scan(&count); err != nil || count != 2 {
 		t.Fatal("create audit", err, count)
+	}
+}
+
+func TestStaleClaim(t *testing.T) {
+	m := testManager(t)
+	ctx := t.Context()
+	b, err := m.Create(ctx, testTenant(), "claim", CreateRequest{Profile: "dev", TTL: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, err := m.get(ctx, "alpha", b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.claimToken = "previous"
+	deadline := time.Now().Unix() + 20
+	if _, err := m.db.Exec("UPDATE boxes SET claimed=$1,claim_token='current' WHERE id=$2", deadline, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{Provisioning, Terminating} {
+		if state == Terminating {
+			if err := m.Delete(ctx, "alpha", b.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := m.finish(stale, Ready, "", 10); err != nil {
+			t.Fatal(err)
+		}
+		var got, token string
+		var claimed int64
+		err := m.db.QueryRow("SELECT state,claimed,claim_token FROM boxes WHERE id=$1", b.ID).Scan(&got, &claimed, &token)
+		if err != nil || got != state || token != "current" || claimed != deadline {
+			t.Fatal("old result changed current claim", got, claimed, token, err)
+		}
+	}
+}
+
+type terminateOnConnect struct {
+	Runtime
+	peer *Manager
+}
+
+func (r *terminateOnConnect) Connect(ctx context.Context, i Instance) (*grpc.ClientConn, error) {
+	if err := r.peer.Delete(ctx, "alpha", i.ID); err != nil {
+		return nil, err
+	}
+	if err := r.peer.step(ctx, i.ID); err != nil {
+		return nil, err
+	}
+	return grpc.NewClient("passthrough:///unused", grpc.WithTransportCredentials(insecure.NewCredentials()))
+}
+
+func TestStartRacingTermination(t *testing.T) {
+	m := testManager(t)
+	ctx := t.Context()
+	m.rt = &terminateOnConnect{peer: New(m.db, &deletion{})}
+	b, err := m.Create(ctx, testTenant(), "race", CreateRequest{Profile: "dev", TTL: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.disconnect(b.ID)
+	if _, err := m.db.Exec("UPDATE boxes SET state='Ready' WHERE id=$1", b.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.Start(ctx, "alpha", b.ID, "cmd", Command{Argv: []string{"true"}, Timeout: 1})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatal("accepted after termination", err)
+	}
+	var n int
+	if err := m.db.QueryRow("SELECT count(*) FROM runs WHERE box=$1", b.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatal("orphan execution", n, err)
+	}
+}
+
+func TestUpgradeExistingState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(schema + `
+	INSERT INTO workspaces VALUES('alpha','cache','vol','');
+	INSERT INTO boxes(id,tenant,idem,digest,profile,spec,workspace,volume,state,created,expires)
+	VALUES('box','alpha','a','','dev','{}','cache','vol','Terminated',1,2);
+	INSERT INTO runs(id,box,idem,digest,state,created) VALUES('run','box','b','','dispatching',1);`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var initialized bool
+	if err := db.QueryRow("SELECT initialized FROM workspaces WHERE volume='vol'").Scan(&initialized); err != nil || !initialized {
+		t.Fatal("legacy workspace treated as new", err)
+	}
+	run, err := New(db, nil).Execution(t.Context(), "alpha", "box", "run", false)
+	if err != nil || run.State != "unknown" {
+		t.Fatal("unresolved execution", run, err)
 	}
 }
 

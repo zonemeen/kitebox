@@ -102,6 +102,32 @@ func TestBoundedReplayAndExit(t *testing.T) {
 	}
 }
 
+func TestCancelBeforeStart(t *testing.T) {
+	c, dir := client(t)
+	ctx := t.Context()
+	key := &wire.Key{Id: "early"}
+	for range 2 {
+		res, err := c.Cancel(ctx, key)
+		if err != nil || res.State != "canceled" {
+			t.Fatal("cancel", res, err)
+		}
+	}
+	res, err := c.Start(ctx, &wire.Command{Id: key.Id, Argv: []string{"touch", "marker"}, Timeout: 5})
+	if err != nil || res.State != "canceled" {
+		t.Fatal("late dispatch", res, err)
+	}
+	stream, err := c.Follow(ctx, &wire.Cursor{Id: key.Id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, err := stream.Recv(); err != nil || e.GetResult().GetState() != "canceled" {
+		t.Fatal("missing cancellation result", e, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+		t.Fatal("late start ran the command")
+	}
+}
+
 func TestStopProcess(t *testing.T) {
 	c, _ := client(t)
 	for _, state := range []string{"timed_out", "canceled"} {

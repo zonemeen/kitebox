@@ -51,8 +51,10 @@ func (m *Manager) Start(ctx context.Context, tenant, id, key string, in Command)
 	defer tx.Rollback()
 	var digest string
 	var old string
-	err = tx.QueryRow(`INSERT INTO runs(id,box,idem,digest,state,created) VALUES($1,$2,$3,$4,'dispatching',$5)
-	ON CONFLICT(box,idem) DO UPDATE SET idem=excluded.idem RETURNING id,digest,state,code`, x.ID, id, key, hash(in), time.Now().Unix()).Scan(&old, &digest, &x.State, &x.ExitCode)
+	err = tx.QueryRowContext(ctx, m.runInsert(), x.ID, id, key, hash(in), time.Now().Unix(), tenant).Scan(&old, &digest, &x.State, &x.ExitCode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Execution{}, ErrConflict
+	}
 	if err != nil {
 		return x, err
 	}
@@ -75,9 +77,7 @@ func (m *Manager) Start(ctx context.Context, tenant, id, key string, in Command)
 	res, err := c.Start(send, &wire.Command{Id: x.ID, Argv: in.Argv, Timeout: in.Timeout})
 	if err != nil {
 		if status.Code(err) == codes.ResourceExhausted {
-			x.State = "rejected"
-			_, err = m.db.ExecContext(send, "UPDATE runs SET state='rejected' WHERE id=$1", x.ID)
-			return x, err
+			return m.saveResult(send, id, &wire.Result{Id: x.ID, State: "rejected"}, x.ID)
 		}
 		return x, nil
 	}
@@ -90,11 +90,18 @@ func (m *Manager) saveResult(ctx context.Context, box string, res *wire.Result, 
 	}
 	x := Execution{res.Id, res.State, res.ExitCode}
 	switch x.State {
-	case "running", "exited", "canceled", "timed_out", "failed", "unknown":
+	case "running", "exited", "canceled", "timed_out", "failed", "rejected", "unknown":
 	default:
 		return Execution{}, ErrUnavailable
 	}
-	_, err := m.db.ExecContext(ctx, `UPDATE runs SET state=$1,code=$2 WHERE box=$3 AND id=$4 AND state IN ('dispatching','running')`, x.State, x.ExitCode, box, want)
+	result, err := m.db.ExecContext(ctx, `UPDATE runs SET state=$1,code=$2 WHERE box=$3 AND id=$4 AND state IN ('dispatching','running')`, x.State, x.ExitCode, box, want)
+	if err != nil {
+		return x, err
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		// A cancellation or termination may already have committed a final result.
+		err = m.db.QueryRowContext(ctx, "SELECT state,code FROM runs WHERE box=$1 AND id=$2", box, want).Scan(&x.State, &x.ExitCode)
+	}
 	return x, err
 }
 
@@ -123,6 +130,9 @@ func (m *Manager) Execution(ctx context.Context, tenant, box, id string, cancel 
 		res, err = c.Status(ctx, &wire.Key{Id: id})
 	}
 	if status.Code(err) == codes.NotFound && x.State == "dispatching" {
+		if cancel {
+			return x, ErrPending
+		}
 		return x, nil
 	}
 	if err != nil {

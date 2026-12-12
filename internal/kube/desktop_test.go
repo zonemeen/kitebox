@@ -89,12 +89,17 @@ func TestDesktop(t *testing.T) {
 		Image:     "redis:7@sha256:2e3eb11462c4e3759e6972678dd051d150ff54b1e60714b3c33b701260172a90",
 		CPUMillis: 200, MemoryMiB: 128, DiskMiB: 64}}}
 	request := kitebox.CreateRequest{Profile: "demo", TTL: 180, Workspace: "test"}
+	var workspaceID string
 	for cycle := range 2 {
 		k := fmt.Sprint(cycle)
 		box, err := a.Create(ctx, tenant, k, request)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if box.WorkspaceID == "" || cycle > 0 && box.WorkspaceID != workspaceID {
+			t.Fatal("workspace identity changed on reattachment")
+		}
+		workspaceID = box.WorkspaceID
 		replay, err := b.Create(ctx, tenant, k, request)
 		if err != nil || replay.ID != box.ID {
 			t.Fatalf("replay %v", err)
@@ -151,8 +156,13 @@ func TestDesktop(t *testing.T) {
 		t.Log("confirmed deletion, cycle", cycle)
 	}
 	for range 30 {
-		err = a.Release(ctx, "test", "test")
+		err = a.Release(ctx, "test", "test", workspaceID)
 		if err == nil {
+			// A reattachment must never recreate a missing PVC.
+			i := kitebox.Instance{Volume: workspaceID, Profile: tenant.Profiles["demo"]}
+			if err := rt.ensureVolume(ctx, i); !errors.Is(err, kitebox.ErrWorkspaceMissing) {
+				t.Fatal("missing PVC", err)
+			}
 			return
 		}
 		if !errors.Is(err, kitebox.ErrPending) {
