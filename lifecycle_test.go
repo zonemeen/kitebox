@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -253,7 +254,7 @@ func TestRenewAndExpiry(t *testing.T) {
 	if _, err = m.Renew(ctx, "alpha", b.ID, b.Expires, 0); !errors.Is(err, ErrInvalid) {
 		t.Fatal("missing version accepted", err)
 	}
-	if same, err := m.Renew(ctx, "alpha", b.ID, b.Expires, row.Version); err != nil || same != row.Sandbox {
+	if same, err := m.Renew(ctx, "alpha", b.ID, b.Expires, row.Version); err != nil || !reflect.DeepEqual(same, row.Sandbox) {
 		t.Fatal("unchanged expiry", same, err)
 	}
 	renewed, err := m.Renew(ctx, "alpha", b.ID, b.Expires+10, row.Version)
@@ -269,7 +270,7 @@ func TestRenewAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	now, err := m.Get(ctx, "alpha", b.ID)
-	if err != nil || now != renewed {
+	if err != nil || !reflect.DeepEqual(now, renewed) {
 		t.Fatal("stale probe replaced lease", err)
 	}
 	if _, err = m.db.Exec("UPDATE boxes SET expires=$1 WHERE id=$2", time.Now().Unix()-1, b.ID); err != nil {

@@ -13,7 +13,7 @@ The architecture and deployment guides are in Chinese.
 | Single host (default) | Local Docker CLI and Docker Engine, built-in SQLite in WAL mode | Development and trusted automation |
 | Cluster (optional) | Kubernetes, PostgreSQL, a network plugin that enforces NetworkPolicy | Scheduling across nodes or running multiple controller replicas |
 
-The `kiteboxd` controller manages authentication, leases, quotas, and cleanup. Each sandbox runs its own `kitebox-runner`. On Docker, the controller reuses a private Docker exec connection, and the sandbox has no external network access. On Kubernetes, the controller connects directly to the Pod over mutual TLS. Both deployments use the same HTTP API and execution protocol.
+The `kiteboxd` controller manages authentication, leases, quotas, and cleanup. Each sandbox runs its own `kitebox-runner`. On Docker, the controller reuses a private Docker exec connection, and sandboxes have no external network access by default. On Kubernetes, the controller connects directly to the Pod over mutual TLS. Both deployments use the same HTTP API and execution protocol.
 
 ## Local quickstart
 
@@ -67,7 +67,7 @@ Stopping the controller leaves the sandboxes and state database intact. The cont
 
 - Creating a sandbox or starting an execution returns HTTP 202. Wait for `Ready` before using the sandbox and for `Terminated` after requesting deletion. Timestamps are Unix seconds. Renew with the current `version` and an `expires_at` up to 24 hours from creation. A stale version or a lease that expires while waiting for the database lock returns 409.
 - Retry a create or execution request for the same tenant and target with the original `Idempotency-Key` and parameters. KiteBox returns the stored record even after termination. Changing the parameters returns 409. Only new executions require a `Ready` sandbox with a valid lease.
-- Pass the command as an `argv` array. Processes start in `/work`. To use shell syntax, explicitly invoke a shell available in the image. If cancellation reaches the Runner before the start request, it records the execution ID and prevents the command from running. Cancellation and timeouts terminate the running process group. Check the final execution state for the outcome.
+- Pass the command as an `argv` array. Processes start in `/work` by default. To use shell syntax, explicitly invoke a shell available in the image. If cancellation reaches the Runner before the start request, it records the execution ID and prevents the command from running. Cancellation and timeouts terminate the running process group. Check the final execution state for the outcome.
 - Resume a server-sent events (SSE) stream with `Last-Event-ID`. Quiet streams send keepalive comments without advancing the cursor. Each execution retains the most recent 256 KiB or 256 events, whichever limit is reached first. A `gap` event signals missing output.
 - Retrieve the final status and any output you need before deletion. The Runner keeps output in memory. The controller makes a final, time-limited status check before cleanup. Unconfirmed results become `unknown` and commands are never replayed automatically.
 - File paths are relative to the workspace and resolved with Go’s `os.Root`. Uploads use a temporary file in the destination directory and replace the target atomically. The upload limit is 64 MiB. A directory listing supports up to 1,000 entries. You can delete files and empty directories.
@@ -86,6 +86,32 @@ Copy [kitebox.json](kitebox.json) and pass its path with `-config`. Each tenant 
 | `runner`, `docker_context` | Absolute path to the local Runner or a path relative to the startup directory. The Docker daemon must be able to mount it read-only. The current Docker context is the default. |
 | `KITEBOX_DB` | Defaults to `.kitebox/state.db` on local disk for one controller. Cluster replicas share a PostgreSQL connection URL. |
 | `workspace_limit` | Maximum retained workspaces per tenant. Defaults to 0. When enabled, pass a `workspace` name at creation. Names are scoped to each tenant, and only one sandbox can mount a workspace at a time. |
+
+### Optional profile settings
+
+Merge only the fields you need into a tenant's profile in [kitebox.json](kitebox.json). The controller records the profile when it creates a sandbox. Updates apply to new sandboxes.
+
+```json
+{
+  "network": "web",
+  "ports": [4500],
+  "work_dir": "/project",
+  "uid": 1000,
+  "gid": 1000,
+  "tmp_mib": 64,
+  "env": {"TMPDIR": "/scratch"},
+  "mounts": [
+    {"path": "/scratch", "size_mib": 16},
+    {"path": "/tools", "volume": "agent-tools"}
+  ],
+  "seccomp_profile": "deploy/bwrap.json"
+}
+```
+
+- **Network.** The default is `none`. Docker joins an existing network named `web`. A shared bridge can allow outbound traffic and access between its members. Use a dedicated network and enforce destination rules at the firewall or proxy. Kubernetes sets `kitebox.io/network=web`. Apply the [optional egress policy](deploy/egress.yaml) alongside [isolation.yaml](deploy/isolation.yaml) to allow cluster DNS and outbound IPv4 TCP 443 with the listed exclusions.
+- **Services.** No ports are enabled by default. Bind the service to `127.0.0.1` inside the sandbox. Once it is listening, send authenticated HTTP requests or a WebSocket handshake to `/v1/sandboxes/{box}/ports/4500/`. The Runner forwards the remaining path and query over its private channel. No host port or Kubernetes Service is needed. A connection ends by the original lease deadline. Reconnect after renewal to use the extended lease. The sandbox response lists approved `ports` (1024–65535, excluding 8443). The proxy strips controller authorization and cookies. Use `X-KiteBox-Service-Authorization` for a separate upstream authorization header.
+- **Execution.** The working directory, default home and file API root share `work_dir` (default `/work`). The UID defaults to 65532 and the GID to the UID. Keep them consistent when reattaching a workspace. `tmp_mib` sizes `/tmp` (default 32 MiB). For each additional mount, specify a private memory filesystem size or an existing read-only Docker volume or PVC. Mount paths must be absolute and disjoint. Use `env` for non-secret settings only. Values appear in the profile snapshot and Runner arguments.
+- **Nested isolation.** Omit `seccomp_profile` to keep the runtime default. The optional [bubblewrap profile](deploy/bwrap.json) requires unprivileged user namespaces and compatible host security policies. Docker resolves the path from the controller's working directory. On Kubernetes, provision that relative path under each eligible node's kubelet seccomp directory. The profile permits additional system calls. Review it for your runtime before enabling it.
 
 ### Retained workspaces
 

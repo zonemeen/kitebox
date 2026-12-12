@@ -1,12 +1,14 @@
 package kitebox
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -73,7 +75,9 @@ func (m *Manager) Handler(auth Authenticate) http.Handler {
 			if out.code == 0 {
 				out.WriteHeader(http.StatusNoContent)
 			}
-			counts[out.code/100].Add(1)
+			if out.code < 600 {
+				counts[out.code/100].Add(1)
+			}
 			if r.Method != "GET" || out.code >= 400 {
 				slog.Info("request", "tenant", t.Name, "route", pattern, "sandbox", r.PathValue("box"), "execution", r.PathValue("run"), "status", out.code, "ms", time.Since(start).Milliseconds())
 			}
@@ -192,12 +196,22 @@ func (m *Manager) Handler(auth Authenticate) http.Handler {
 		route(method+" "+box+"/files", files, m.files)
 	}
 	route("GET "+box+"/entries", files, m.entries)
+	route(box+"/ports/{port}", streams, m.port)
+	route(box+"/ports/{port}/{path...}", streams, m.port)
 	return mux
 }
 
 type response struct {
 	http.ResponseWriter
 	code int
+}
+
+func (w *response) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.code = http.StatusSwitchingProtocols
+	}
+	return c, rw, err
 }
 
 func (w *response) Unwrap() http.ResponseWriter { return w.ResponseWriter }

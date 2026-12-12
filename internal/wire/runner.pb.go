@@ -353,6 +353,7 @@ type Chunk struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
 	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	Port          uint32                 `protobuf:"varint,3,opt,name=port,proto3" json:"port,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -399,6 +400,13 @@ func (x *Chunk) GetData() []byte {
 		return x.Data
 	}
 	return nil
+}
+
+func (x *Chunk) GetPort() uint32 {
+	if x != nil {
+		return x.Port
+	}
+	return 0
 }
 
 type Entry struct {
@@ -532,16 +540,17 @@ const file_internal_wire_runner_proto_rawDesc = "" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x16\n" +
 	"\x06stream\x18\x02 \x01(\tR\x06stream\x12\x12\n" +
 	"\x04data\x18\x03 \x01(\fR\x04data\x12*\n" +
-	"\x06result\x18\x04 \x01(\v2\x12.kitebox.v1.ResultR\x06result\"/\n" +
+	"\x06result\x18\x04 \x01(\v2\x12.kitebox.v1.ResultR\x06result\"C\n" +
 	"\x05Chunk\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"M\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\x12\x12\n" +
+	"\x04port\x18\x03 \x01(\rR\x04port\"M\n" +
 	"\x05Entry\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x03R\x04size\x12\x1c\n" +
 	"\tdirectory\x18\x03 \x01(\bR\tdirectory\"6\n" +
 	"\aListing\x12+\n" +
-	"\aentries\x18\x01 \x03(\v2\x11.kitebox.v1.EntryR\aentries2\xb3\x03\n" +
+	"\aentries\x18\x01 \x03(\v2\x11.kitebox.v1.EntryR\aentries2\xe5\x03\n" +
 	"\x06Runner\x12+\n" +
 	"\x05Check\x12\x11.kitebox.v1.Empty\x1a\x0f.kitebox.v1.Key\x120\n" +
 	"\x05Start\x12\x13.kitebox.v1.Command\x1a\x12.kitebox.v1.Result\x12-\n" +
@@ -551,7 +560,8 @@ const file_internal_wire_runner_proto_rawDesc = "" +
 	"\x04Read\x12\x0f.kitebox.v1.Key\x1a\x11.kitebox.v1.Chunk0\x01\x12/\n" +
 	"\x05Write\x12\x11.kitebox.v1.Chunk\x1a\x11.kitebox.v1.Empty(\x01\x12,\n" +
 	"\x04List\x12\x0f.kitebox.v1.Key\x1a\x13.kitebox.v1.Listing\x12,\n" +
-	"\x06Remove\x12\x0f.kitebox.v1.Key\x1a\x11.kitebox.v1.EmptyB+Z)github.com/zonemeen/kitebox/internal/wireb\x06proto3"
+	"\x06Remove\x12\x0f.kitebox.v1.Key\x1a\x11.kitebox.v1.Empty\x120\n" +
+	"\x04Port\x12\x11.kitebox.v1.Chunk\x1a\x11.kitebox.v1.Chunk(\x010\x01B+Z)github.com/zonemeen/kitebox/internal/wireb\x06proto3"
 
 var (
 	file_internal_wire_runner_proto_rawDescOnce sync.Once
@@ -589,17 +599,19 @@ var file_internal_wire_runner_proto_depIdxs = []int32{
 	6,  // 8: kitebox.v1.Runner.Write:input_type -> kitebox.v1.Chunk
 	1,  // 9: kitebox.v1.Runner.List:input_type -> kitebox.v1.Key
 	1,  // 10: kitebox.v1.Runner.Remove:input_type -> kitebox.v1.Key
-	1,  // 11: kitebox.v1.Runner.Check:output_type -> kitebox.v1.Key
-	3,  // 12: kitebox.v1.Runner.Start:output_type -> kitebox.v1.Result
-	3,  // 13: kitebox.v1.Runner.Status:output_type -> kitebox.v1.Result
-	3,  // 14: kitebox.v1.Runner.Cancel:output_type -> kitebox.v1.Result
-	5,  // 15: kitebox.v1.Runner.Follow:output_type -> kitebox.v1.Event
-	6,  // 16: kitebox.v1.Runner.Read:output_type -> kitebox.v1.Chunk
-	0,  // 17: kitebox.v1.Runner.Write:output_type -> kitebox.v1.Empty
-	8,  // 18: kitebox.v1.Runner.List:output_type -> kitebox.v1.Listing
-	0,  // 19: kitebox.v1.Runner.Remove:output_type -> kitebox.v1.Empty
-	11, // [11:20] is the sub-list for method output_type
-	2,  // [2:11] is the sub-list for method input_type
+	6,  // 11: kitebox.v1.Runner.Port:input_type -> kitebox.v1.Chunk
+	1,  // 12: kitebox.v1.Runner.Check:output_type -> kitebox.v1.Key
+	3,  // 13: kitebox.v1.Runner.Start:output_type -> kitebox.v1.Result
+	3,  // 14: kitebox.v1.Runner.Status:output_type -> kitebox.v1.Result
+	3,  // 15: kitebox.v1.Runner.Cancel:output_type -> kitebox.v1.Result
+	5,  // 16: kitebox.v1.Runner.Follow:output_type -> kitebox.v1.Event
+	6,  // 17: kitebox.v1.Runner.Read:output_type -> kitebox.v1.Chunk
+	0,  // 18: kitebox.v1.Runner.Write:output_type -> kitebox.v1.Empty
+	8,  // 19: kitebox.v1.Runner.List:output_type -> kitebox.v1.Listing
+	0,  // 20: kitebox.v1.Runner.Remove:output_type -> kitebox.v1.Empty
+	6,  // 21: kitebox.v1.Runner.Port:output_type -> kitebox.v1.Chunk
+	12, // [12:22] is the sub-list for method output_type
+	2,  // [2:12] is the sub-list for method input_type
 	2,  // [2:2] is the sub-list for extension type_name
 	2,  // [2:2] is the sub-list for extension extendee
 	0,  // [0:2] is the sub-list for field type_name

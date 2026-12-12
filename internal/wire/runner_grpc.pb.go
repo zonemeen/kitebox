@@ -28,6 +28,7 @@ const (
 	Runner_Write_FullMethodName  = "/kitebox.v1.Runner/Write"
 	Runner_List_FullMethodName   = "/kitebox.v1.Runner/List"
 	Runner_Remove_FullMethodName = "/kitebox.v1.Runner/Remove"
+	Runner_Port_FullMethodName   = "/kitebox.v1.Runner/Port"
 )
 
 // RunnerClient is the client API for Runner service.
@@ -43,6 +44,8 @@ type RunnerClient interface {
 	Write(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[Chunk, Empty], error)
 	List(ctx context.Context, in *Key, opts ...grpc.CallOption) (*Listing, error)
 	Remove(ctx context.Context, in *Key, opts ...grpc.CallOption) (*Empty, error)
+	// First client frame selects a loopback port. All later frames carry bytes.
+	Port(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Chunk, Chunk], error)
 }
 
 type runnerClient struct {
@@ -164,6 +167,19 @@ func (c *runnerClient) Remove(ctx context.Context, in *Key, opts ...grpc.CallOpt
 	return out, nil
 }
 
+func (c *runnerClient) Port(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Chunk, Chunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Runner_ServiceDesc.Streams[3], Runner_Port_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[Chunk, Chunk]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Runner_PortClient = grpc.BidiStreamingClient[Chunk, Chunk]
+
 // RunnerServer is the server API for Runner service.
 // All implementations must embed UnimplementedRunnerServer
 // for forward compatibility.
@@ -177,6 +193,8 @@ type RunnerServer interface {
 	Write(grpc.ClientStreamingServer[Chunk, Empty]) error
 	List(context.Context, *Key) (*Listing, error)
 	Remove(context.Context, *Key) (*Empty, error)
+	// First client frame selects a loopback port. All later frames carry bytes.
+	Port(grpc.BidiStreamingServer[Chunk, Chunk]) error
 	mustEmbedUnimplementedRunnerServer()
 }
 
@@ -213,6 +231,9 @@ func (UnimplementedRunnerServer) List(context.Context, *Key) (*Listing, error) {
 }
 func (UnimplementedRunnerServer) Remove(context.Context, *Key) (*Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method Remove not implemented")
+}
+func (UnimplementedRunnerServer) Port(grpc.BidiStreamingServer[Chunk, Chunk]) error {
+	return status.Error(codes.Unimplemented, "method Port not implemented")
 }
 func (UnimplementedRunnerServer) mustEmbedUnimplementedRunnerServer() {}
 func (UnimplementedRunnerServer) testEmbeddedByValue()                {}
@@ -372,6 +393,13 @@ func _Runner_Remove_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Runner_Port_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(RunnerServer).Port(&grpc.GenericServerStream[Chunk, Chunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Runner_PortServer = grpc.BidiStreamingServer[Chunk, Chunk]
+
 // Runner_ServiceDesc is the grpc.ServiceDesc for Runner service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -418,6 +446,12 @@ var Runner_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Write",
 			Handler:       _Runner_Write_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "Port",
+			Handler:       _Runner_Port_Handler,
+			ServerStreams: true,
 			ClientStreams: true,
 		},
 	},

@@ -123,7 +123,9 @@ func scan(r row) (record, error) {
 	}
 	b.instance.ID = b.ID
 	b.instance.Volume = b.WorkspaceID
-	return b, json.Unmarshal([]byte(raw), &b.instance.Profile)
+	err = json.Unmarshal([]byte(raw), &b.instance.Profile)
+	b.Ports = b.instance.Profile.Ports
+	return b, err
 }
 
 func audit(tx *sql.Tx, tenant, id, action string) error {
@@ -150,7 +152,7 @@ func (m *Manager) runInsert() string {
 func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateRequest) (Sandbox, error) {
 	var zero Sandbox
 	profile, ok := t.Profiles[in.Profile]
-	if !ok || key == "" || len(key) > 128 || in.TTL < 1 || in.TTL > int(MaxLife.Seconds()) ||
+	if !ok || !profile.valid() || key == "" || len(key) > 128 || in.TTL < 1 || in.TTL > int(MaxLife.Seconds()) ||
 		(in.Workspace != "" && !name.MatchString(in.Workspace)) {
 		return zero, ErrInvalid
 	}
@@ -181,7 +183,7 @@ func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateReq
 		return zero, ErrQuota
 	}
 	now := time.Now().Unix()
-	s := Sandbox{ID: newID(), Profile: in.Profile, Workspace: in.Workspace, State: Provisioning, Created: now, Expires: now + int64(in.TTL), Version: 1}
+	s := Sandbox{ID: newID(), Profile: in.Profile, Ports: slices.Clone(profile.Ports), Workspace: in.Workspace, State: Provisioning, Created: now, Expires: now + int64(in.TTL), Version: 1}
 	if in.Workspace != "" {
 		if err = tx.QueryRow("SELECT COUNT(*) FROM workspaces WHERE tenant=$1 AND name<>$2", t.Name, in.Workspace).Scan(&n); err != nil {
 			return zero, err

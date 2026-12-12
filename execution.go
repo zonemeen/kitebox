@@ -28,6 +28,10 @@ func (m *Manager) active(ctx context.Context, tenant, id string) (wire.RunnerCli
 	if err != nil {
 		return nil, err
 	}
+	return m.readyClient(ctx, b)
+}
+
+func (m *Manager) readyClient(ctx context.Context, b record) (wire.RunnerClient, error) {
 	if b.State != Ready || time.Now().Unix() >= b.Expires {
 		return nil, ErrConflict
 	}

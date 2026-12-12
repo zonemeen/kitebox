@@ -10,6 +10,8 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"google.golang.org/grpc"
@@ -28,6 +30,14 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) == 3 && args[0] == "init-volume" {
+		uid, uerr := strconv.Atoi(args[1])
+		gid, gerr := strconv.Atoi(args[2])
+		if uerr != nil || gerr != nil || uid <= 0 || gid <= 0 {
+			return errors.New("invalid volume owner")
+		}
+		return os.Chown("/work", uid, gid)
+	}
 	if len(args) == 1 {
 		switch args[0] {
 		case "connect":
@@ -43,13 +53,24 @@ func run(args []string) error {
 			return os.Chown("/work", 65532, 65532)
 		}
 	}
-	if len(args) != 2 || (args[0] != "local" && args[0] != "tls") {
+	if len(args) < 2 || (args[0] != "local" && args[0] != "tls") {
 		return errors.New("expected local|tls and sandbox id")
 	}
 	if os.Getpid() == 1 {
 		return supervise()
 	}
-	root, err := os.OpenRoot("/work")
+	if len(args) == 2 {
+		args = append(args, "/work")
+	}
+	// exec.Command resolves argv[0] against the Runner's PATH before setting Cmd.Env.
+	for _, arg := range args[3:] {
+		if value, ok := strings.CutPrefix(arg, "PATH="); ok {
+			if err := os.Setenv("PATH", value); err != nil {
+				return err
+			}
+		}
+	}
+	root, err := os.OpenRoot(args[2])
 	if err != nil {
 		return err
 	}
@@ -78,7 +99,7 @@ func run(args []string) error {
 	}
 	defer l.Close()
 	s := grpc.NewServer(opts...)
-	wire.RegisterRunnerServer(s, runner.New(args[1], root))
+	wire.RegisterRunnerServer(s, runner.New(args[1], root, args[3:]...))
 	return s.Serve(l)
 }
 

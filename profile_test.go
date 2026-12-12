@@ -1,0 +1,34 @@
+package kitebox
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestProfile(t *testing.T) {
+	tenant := testTenant()
+	p := tenant.Profiles["dev"].WithDefaults()
+	if p.Network != "none" || len(p.Ports) != 0 || p.WorkDir != "/work" || p.UID != 65532 ||
+		p.GID != 65532 || p.TmpMiB != 32 || p.SeccompProfile != "" {
+		t.Fatal("unexpected defaults", p)
+	}
+	for _, invalid := range []string{
+		`{"network":"host"}`, `{"network":"container:other"}`, `{"ports":[80]}`,
+		`{"ports":[8443]}`, `{"ports":[65536]}`, `{"ports":[4500,4500]}`,
+		`{"uid":-1}`, `{"gid":-1}`, `{"tmp_mib":-1}`, `{"work_dir":"/identity"}`,
+		`{"work_dir":"/a/../b"}`, `{"env":{"a=b":"c"}}`, `{"seccomp_profile":"../other.json"}`,
+		`{"mounts":[{"path":"/tools","volume":"/etc"}]}`,
+		`{"mounts":[{"path":"/work/sub","size_mib":4}]}`,
+		`{"mounts":[{"path":"/tools","volume":"kb-other"}]}`,
+		`{"mounts":[{"path":"/tools","volume":"data","size_mib":4}]}`,
+	} {
+		q := p
+		if err := json.Unmarshal([]byte(invalid), &q); err != nil {
+			t.Fatal(err)
+		}
+		tenant.Profiles["dev"] = q
+		if tenant.Validate() == nil {
+			t.Error("accepted", invalid)
+		}
+	}
+}

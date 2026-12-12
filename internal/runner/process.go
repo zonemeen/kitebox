@@ -27,13 +27,15 @@ type Server struct {
 	wire.UnimplementedRunnerServer
 	id    string
 	root  *os.Root
+	env   []string
 	mu    sync.Mutex
 	jobs  map[string]*job
 	slots chan struct{}
 }
 
-func New(id string, root *os.Root) *Server {
-	return &Server{id: id, root: root, jobs: make(map[string]*job), slots: make(chan struct{}, 8)}
+func New(id string, root *os.Root, env ...string) *Server {
+	defaults := []string{"HOME=" + root.Name(), "TMPDIR=/tmp", "PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8"}
+	return &Server{id: id, root: root, env: append(defaults, env...), jobs: make(map[string]*job), slots: make(chan struct{}, 8)}
 }
 
 func (s *Server) Check(context.Context, *wire.Empty) (*wire.Key, error) {
@@ -79,15 +81,15 @@ func (s *Server) Start(_ context.Context, req *wire.Command) (*wire.Result, erro
 	go func() {
 		defer func() { <-s.slots }()
 		defer cancel()
-		j.run(ctx, s.root.Name())
+		j.run(ctx, s.root.Name(), s.env)
 	}()
 	return j.snapshot(), nil
 }
 
-func (j *job) run(ctx context.Context, dir string) {
+func (j *job) run(ctx context.Context, dir string, env []string) {
 	cmd := exec.CommandContext(ctx, j.command.Argv[0], j.command.Argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = []string{"HOME=" + dir, "TMPDIR=/tmp", "PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8"}
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second

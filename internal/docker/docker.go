@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/zonemeen/kitebox"
@@ -79,7 +80,7 @@ func (d Runtime) ensureContainer(ctx context.Context, i kitebox.Instance) (strin
 	if !errors.Is(err, kitebox.ErrGone) || i.UID != "" {
 		return uid, err
 	}
-	p := i.Profile
+	p := i.Profile.WithDefaults()
 	// Dockerfile VOLUME would silently add unbounded writable mounts.
 	n, err := d.do(ctx, "image", "inspect", "--format", "{{len .Config.Volumes}}", p.Image)
 	if err != nil {
@@ -88,11 +89,25 @@ func (d Runtime) ensureContainer(ctx context.Context, i kitebox.Instance) (strin
 	if n != "0" {
 		return "", fmt.Errorf("image declares unmanaged volumes")
 	}
-	base := []string{"run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--mount", "type=bind,src=" + d.Runner + ",dst=" + executable + ",readonly", "--entrypoint", executable}
+	base := []string{"run", "--rm", "--pull=never", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--mount", "type=bind,src=" + d.Runner + ",dst=" + executable + ",readonly", "--entrypoint", executable}
 	if p.RuntimeClass != "" {
 		base = append(base, "--runtime", p.RuntimeClass)
 	}
 	args := append([]string{}, base...)
+	args = append(args, "--network="+p.Network, "--workdir="+p.WorkDir, fmt.Sprintf("--user=%d:%d", p.UID, p.GID))
+	if p.SeccompProfile != "" {
+		args = append(args, "--security-opt=seccomp="+p.SeccompProfile)
+	}
+	for _, m := range p.Mounts {
+		if m.Volume == "" {
+			args = append(args, "--tmpfs", memoryMount(m.Path, m.SizeMiB, p))
+			continue
+		}
+		if _, err := d.do(ctx, "volume", "inspect", "--format", "{{.Name}}", m.Volume); err != nil {
+			return "", err
+		}
+		args = append(args, "--mount", "type=volume,src="+m.Volume+",dst="+m.Path+",readonly,volume-nocopy")
+	}
 	if i.Volume != "" {
 		v := "kitebox-" + i.Volume
 		err := d.checkVolume(ctx, i.Volume)
@@ -108,20 +123,25 @@ func (d Runtime) ensureContainer(ctx context.Context, i kitebox.Instance) (strin
 		} else if err != nil {
 			return "", err
 		}
-		mount := "type=volume,src=" + v + ",dst=/work,volume-nocopy"
-		init := append(base, "--cap-add=CHOWN", "--user=0", "--mount", mount, p.Image, "init-volume")
+		mount := "type=volume,src=" + v + ",volume-nocopy,dst="
+		init := append(base, "--network=none", "--cap-add=CHOWN", "--user=0", "--mount", mount+"/work", p.Image, "init-volume", strconv.Itoa(p.UID), strconv.Itoa(p.GID))
 		if _, err = d.do(ctx, init...); err != nil {
 			return "", err
 		}
-		args = append(args, "--mount", mount)
+		args = append(args, "--mount", mount+p.WorkDir)
 	} else {
-		args = append(args, "--tmpfs", fmt.Sprintf("/work:rw,nosuid,nodev,uid=65532,gid=65532,mode=0700,size=%dm", p.DiskMiB))
+		args = append(args, "--tmpfs", memoryMount(p.WorkDir, p.DiskMiB, p))
 	}
 	args = append(args, "--detach", "--init", "--name=kitebox-"+i.ID, "--label=kitebox.id="+i.ID,
-		"--user=65532:65532", "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,size=32m,mode=1777",
+		"--pids-limit=128", fmt.Sprintf("--tmpfs=/tmp:rw,nosuid,nodev,size=%dm,mode=1777", p.TmpMiB),
 		fmt.Sprintf("--cpus=%.3f", float64(p.CPUMillis)/1000), fmt.Sprintf("--memory=%dm", p.MemoryMiB),
-		"--log-driver=none", p.Image, "local", i.ID)
+		"--log-driver=none", p.Image)
+	args = append(args, p.RunnerArgs("local", i.ID)...)
 	return d.do(ctx, args...)
+}
+
+func memoryMount(dir string, size int, p kitebox.Profile) string {
+	return fmt.Sprintf("%s:rw,nosuid,nodev,uid=%d,gid=%d,mode=0700,size=%dm", dir, p.UID, p.GID, size)
 }
 
 func (d Runtime) Destroy(ctx context.Context, i kitebox.Instance) error {

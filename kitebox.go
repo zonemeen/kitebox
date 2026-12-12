@@ -41,14 +41,6 @@ const (
 	MaxLife      = 24 * time.Hour
 )
 
-type Profile struct {
-	Image        string `json:"image"`
-	CPUMillis    int    `json:"cpu_millis"`
-	MemoryMiB    int    `json:"memory_mib"`
-	DiskMiB      int    `json:"disk_mib"`
-	RuntimeClass string `json:"runtime_class,omitempty"`
-}
-
 type Tenant struct {
 	Name           string             `json:"name"`
 	Limit          int                `json:"limit"`
@@ -65,6 +57,7 @@ type CreateRequest struct {
 type Sandbox struct {
 	ID          string `json:"id"`
 	Profile     string `json:"profile"`
+	Ports       []int  `json:"ports,omitempty"`
 	Workspace   string `json:"workspace,omitempty"`
 	WorkspaceID string `json:"workspace_id,omitempty"`
 	State       string `json:"state"`
@@ -117,11 +110,7 @@ func (t Tenant) Validate() error {
 		return ErrInvalid
 	}
 	for key, p := range t.Profiles {
-		if !name.MatchString(key) || !image.MatchString(p.Image) ||
-			p.CPUMillis < 10 || p.CPUMillis > 128000 ||
-			p.MemoryMiB < 64 || p.MemoryMiB > 1048576 ||
-			p.DiskMiB < 1 || p.DiskMiB > 1048576 ||
-			(p.RuntimeClass != "" && !name.MatchString(p.RuntimeClass)) {
+		if !name.MatchString(key) || !p.valid() {
 			return ErrInvalid
 		}
 	}

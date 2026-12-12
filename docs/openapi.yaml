@@ -126,6 +126,37 @@ paths:
         '204': {description: 已读完全部事件}
         '400': {description: 游标格式无效或超过当前事件序号}
         default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/ports/{port}:
+    description: |
+      访问租户已授权、租约有效且 Ready 的沙箱内的 HTTP 服务。支持 WebSocket Upgrade。
+      在端口后追加 / 或更长的服务路径时，后续路径、查询参数和请求体会转发到沙箱的 127.0.0.1。
+      通用代理支持除 CONNECT 外的 HTTP 方法。具体请求和响应格式由目标服务定义。
+    parameters:
+      - $ref: '#/components/parameters/Box'
+      - name: port
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/ServicePort'}
+      - name: X-KiteBox-Service-Authorization
+        in: header
+        description: 传递给沙箱服务的 Authorization 值。控制面认证信息和 Cookie 不会转发。
+        schema: {type: string}
+    get:
+      operationId: accessService
+      responses:
+        '101': {description: WebSocket 升级成功}
+        '404': {description: 沙箱或端口不可访问，或上游返回 404}
+        '409': {description: 实例未就绪或租约已过期，或上游返回 409}
+        '502': {description: 服务连接失败，或上游返回 502}
+        default: {description: 沙箱服务的响应或控制服务错误}
+    post:
+      operationId: postToService
+      requestBody:
+        content:
+          '*/*':
+            schema: {}
+      responses:
+        default: {description: 沙箱服务的响应或控制服务错误}
   /v1/sandboxes/{box}/files:
     parameters:
       - $ref: '#/components/parameters/Box'
@@ -225,12 +256,21 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Execution'}
   schemas:
+    ServicePort:
+      type: integer
+      minimum: 1024
+      maximum: 65535
+      not: {const: 8443}
     Sandbox:
       type: object
       required: [id, profile, state, created_at, expires_at, version]
       properties:
         id: {type: string}
         profile: {type: string}
+        ports:
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ServicePort'}
         workspace: {type: string}
         workspace_id: {type: string, pattern: '^[0-9a-f]{32}$', description: 保留工作区的唯一标识，重新挂载时保持不变}
         state: {enum: [Provisioning, Ready, Unavailable, Terminating, Terminated]}

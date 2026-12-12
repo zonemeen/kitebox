@@ -38,6 +38,11 @@ func TestDocker(t *testing.T) {
 	}
 	tenant := cfg.Tenants[0]
 	tenant.WorkspaceLimit = 1
+	custom := tenant.Profiles["python"]
+	custom.WorkDir, custom.UID, custom.GID = "/project", 1101, 1202
+	custom.Mounts = []kitebox.Mount{{Path: "/scratch", SizeMiB: 16}}
+	custom.Env = map[string]string{"TMPDIR": "/scratch"}
+	tenant.Profiles["custom"] = custom
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	var server *httptest.Server
 	var shutdown func()
@@ -214,8 +219,16 @@ func TestDocker(t *testing.T) {
 	call("DELETE", path, "", nil, 202)
 	wait(path, kitebox.Terminated)
 	call("DELETE", "workspaces/saved", replacement, nil, 204)
-	ephemeral := create("expire", `{"profile":"python","ttl_seconds":7}`)
+	ephemeral := create("expire", `{"profile":"custom","ttl_seconds":7}`)
 	wait(ephemeral, kitebox.Ready)
+	verify := []byte(`{"argv":["python","-c","import os,tempfile; assert (os.getcwd(),os.getuid(),os.getgid(),tempfile.gettempdir()) == ('/project',1101,1202,'/scratch'); open('custom','w').write(os.environ['HOME'])"],"timeout_seconds":3}`)
+	if err := json.Unmarshal(call("POST", ephemeral+"/executions", "custom", verify, 202), &x); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(call("GET", ephemeral+"/executions/"+x.ID+"/events", "", nil, 200), []byte(`"exit_code":0`)) ||
+		string(call("GET", ephemeral+"/files?path=custom", "", nil, 200)) != "/project" {
+		t.Fatal("custom profile")
+	}
 	if wait(ephemeral, kitebox.Terminated).Reason != "expired" {
 		t.Fatal("not expired")
 	}

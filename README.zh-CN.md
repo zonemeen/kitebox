@@ -11,7 +11,7 @@ KiteBox 是面向 AI Agent 的轻量级沙箱框架，为每个任务提供有�
 | 默认单机 | 本地 Docker CLI、Docker Engine、内置 SQLite WAL | 可信自动化与开发 |
 | 可选集群 | Kubernetes、PostgreSQL、具备策略执行能力的网络插件 | 需要跨节点调度或多副本控制服务的环境 |
 
-控制服务 `kiteboxd` 负责认证、租约、配额与回收。每个环境运行独立的 `kitebox-runner`。Docker 路径通过复用的私有执行通道连接，沙箱没有外部网络。集群路径使用双向 TLS 直连 Pod。两种方式共用 HTTP 接口和执行协议。
+控制服务 `kiteboxd` 负责认证、租约、配额与回收。每个环境运行独立的 `kitebox-runner`。Docker 路径通过复用的私有执行通道连接，沙箱默认关闭外部网络。集群路径使用双向 TLS 直连 Pod。两种方式共用 HTTP 接口和执行协议。
 
 ## 本地启动
 
@@ -63,7 +63,7 @@ kill "$controller"
 
 - 创建和执行返回 HTTP 202。创建后等待 `Ready`，删除后等待 `Terminated`。时间戳为 Unix 秒。续租提交当前 `version` 和新的 `expires_at`，从创建算起最长 24 小时。版本过旧或等待数据库锁期间租约已到期，返回 409。
 - 同一租户对同一目标重试创建或执行请求时，沿用原 `Idempotency-Key` 和参数即可获取原记录，沙箱终止后仍可查询。参数变化返回 409。只有新执行要求沙箱处于 `Ready` 且租约有效。
-- `argv` 是参数数组，工作目录是 `/work`。需要 shell 语义时由调用方明确选择镜像中提供的 shell。取消先于启动到达时，Runner 会记住该执行 ID，迟到的命令不会运行。运行中取消或超时会终止命令进程组，实际结果以执行终态为准。
+- `argv` 是参数数组，默认工作目录是 `/work`。需要 shell 语义时由调用方明确选择镜像中提供的 shell。取消先于启动到达时，Runner 会记住该执行 ID，迟到的命令不会运行。运行中取消或超时会终止命令进程组，实际结果以执行终态为准。
 - SSE 使用 `Last-Event-ID` 续读。无输出时通过注释保活，不占用事件序号。每次执行最多保留最近 256 KiB 或 256 个事件，淘汰会报告 `gap`。
 - 销毁前请取回执行终态和所需输出。输出只保存在 Runner 内存中。控制服务在回收前会限时补查未决执行，仍无法确认的结果记为 `unknown`，不会自动重跑命令。
 - 工作区相对路径通过 Go `os.Root` 解析。上传使用同目录临时文件并原子替换，单次最多 64 MiB。列目录最多 1000 项，删除仅支持文件和空目录。
@@ -82,6 +82,32 @@ kill "$controller"
 | `runner`、`docker_context` | 单机 Runner 绝对路径或相对启动目录的路径，默认使用当前 Docker context。守护进程需要能只读挂载这个文件 |
 | `KITEBOX_DB` | 默认为 `.kitebox/state.db`，一个服务实例独占本地磁盘。集群使用共享 PostgreSQL URL |
 | `workspace_limit` | 每租户最多保留多少工作区，默认 0。开启后创建时传入 `workspace` 名称，按租户隔离，同名工作区同一时间只挂载一次 |
+
+### 可选的环境规格
+
+按需将下列字段合并到 [kitebox.json](kitebox.json) 的租户 Profile 中。创建时会保存规格快照，后续修改只影响新沙箱。
+
+```json
+{
+  "network": "web",
+  "ports": [4500],
+  "work_dir": "/project",
+  "uid": 1000,
+  "gid": 1000,
+  "tmp_mib": 64,
+  "env": {"TMPDIR": "/scratch"},
+  "mounts": [
+    {"path": "/scratch", "size_mib": 16},
+    {"path": "/tools", "volume": "agent-tools"}
+  ],
+  "seccomp_profile": "deploy/bwrap.json"
+}
+```
+
+- **网络**默认使用 `none`。Docker 加入已有的 `web` 网络。共享网桥可能允许出网和成员互访，建议使用专用网络并通过防火墙或代理限制目的地址。Kubernetes 设置 `kitebox.io/network=web` 标签。在[默认隔离策略](deploy/isolation.yaml)之外应用[出网策略示例](deploy/egress.yaml)，可放行集群 DNS 和排除指定网段后的 IPv4 TCP 443。
+- **服务端口**默认关闭。让服务在沙箱内监听 `127.0.0.1`，启动后向 `/v1/sandboxes/{box}/ports/4500/` 发送带认证的 HTTP 请求或 WebSocket 握手。Runner 通过原有私有通道转发后续路径和查询参数，无需发布宿主端口或创建 Kubernetes Service。连接最晚在建立时的租约截止时间关闭，续租后重连可使用新期限。沙箱响应中的 `ports` 列出允许的端口，范围为 1024–65535，保留 8443。代理移除控制面认证头和 Cookie。上游需要单独认证时，用 `X-KiteBox-Service-Authorization` 指定其 Authorization 值。
+- **运行环境**的工作目录、默认 HOME 和文件接口根目录由 `work_dir` 统一指定，默认 `/work`。UID 默认 65532，GID 默认跟随 UID。重挂工作区时应保持一致。`tmp_mib` 设置 `/tmp` 容量，默认 32 MiB。额外挂载可以指定独立内存盘容量，也可以只读挂载已有 Docker 卷或 PVC。路径必须为绝对路径且互不嵌套。`env` 会出现在规格快照和 Runner 参数中，仅用于非敏感配置。
+- **嵌套隔离**默认沿用运行时的 seccomp 策略。可选的 [bubblewrap 配置](deploy/bwrap.json) 需要宿主支持非特权用户命名空间，并允许相应操作。Docker 从控制服务启动目录解析相对路径。Kubernetes 需要在每个候选节点的 kubelet seccomp 目录下预置同名文件。此配置增加了允许的系统调用，启用前请在目标运行时评估。
 
 ### 保留工作区
 

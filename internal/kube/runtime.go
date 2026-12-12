@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -224,30 +226,48 @@ func mb(n int) resource.Quantity { return *resource.NewQuantity(int64(n)<<20, re
 
 func (r *Runtime) manifest(i kitebox.Instance) *v1.Pod {
 	name := "kb-" + i.ID
-	p := i.Profile
+	p := i.Profile.WithDefaults()
 	work := v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{SizeLimit: ptr.To(mb(p.DiskMiB))}}
 	if i.Volume != "" {
 		work = v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "kb-" + i.Volume}}
 	}
 	volumes := []v1.Volume{
 		{Name: "work", VolumeSource: work},
-		{Name: "tmp", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{SizeLimit: ptr.To(mb(32))}}},
+		{Name: "tmp", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{SizeLimit: ptr.To(mb(p.TmpMiB))}}},
 		{Name: "identity", VolumeSource: v1.VolumeSource{Secret: &v1.SecretVolumeSource{SecretName: name, DefaultMode: ptr.To(int32(0440))}}},
 	}
-	mounts := []v1.VolumeMount{{Name: "work", MountPath: "/work"}, {Name: "tmp", MountPath: "/tmp"}, {Name: "identity", MountPath: "/identity", ReadOnly: true}}
+	mounts := []v1.VolumeMount{{Name: "work", MountPath: p.WorkDir}, {Name: "tmp", MountPath: "/tmp"}, {Name: "identity", MountPath: "/identity", ReadOnly: true}}
+	for n, m := range p.Mounts {
+		v := v1.Volume{Name: fmt.Sprintf("extra-%d", n)}
+		if m.Volume == "" {
+			v.EmptyDir = &v1.EmptyDirVolumeSource{Medium: v1.StorageMediumMemory, SizeLimit: ptr.To(mb(m.SizeMiB))}
+		} else {
+			v.PersistentVolumeClaim = &v1.PersistentVolumeClaimVolumeSource{ClaimName: m.Volume, ReadOnly: true}
+		}
+		volumes = append(volumes, v)
+		mounts = append(mounts, v1.VolumeMount{Name: v.Name, MountPath: m.Path, ReadOnly: m.Volume != ""})
+	}
 	bin := "/kitebox-runner"
 	if r.runnerClaim != "" {
 		volumes = append(volumes, v1.Volume{Name: "runner", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: r.runnerClaim, ReadOnly: true}}})
 		mounts = append(mounts, v1.VolumeMount{Name: "runner", MountPath: "/kitebox", ReadOnly: true})
 		bin = "/kitebox/kitebox-runner"
 	}
-	resources := v1.ResourceList{v1.ResourceCPU: *resource.NewMilliQuantity(int64(p.CPUMillis), resource.DecimalSI), v1.ResourceMemory: mb(p.MemoryMiB), v1.ResourceEphemeralStorage: mb(p.DiskMiB + 64)}
+	resources := v1.ResourceList{v1.ResourceCPU: *resource.NewMilliQuantity(int64(p.CPUMillis), resource.DecimalSI), v1.ResourceMemory: mb(p.MemoryMiB), v1.ResourceEphemeralStorage: mb(p.DiskMiB + p.TmpMiB + 32)}
+	args := p.RunnerArgs("tls", i.ID)
+	for n, arg := range args {
+		args[n] = strings.ReplaceAll(arg, "$", "$$") // Keep profile values literal during kubelet expansion.
+	}
+	seccomp := &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault}
+	if p.SeccompProfile != "" {
+		seccomp = &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: &p.SeccompProfile}
+	}
 	spec := v1.PodSpec{
 		RestartPolicy: v1.RestartPolicyNever, AutomountServiceAccountToken: ptr.To(false), EnableServiceLinks: ptr.To(false),
 		ActiveDeadlineSeconds: ptr.To(int64(kitebox.MaxLife / time.Second)), TerminationGracePeriodSeconds: ptr.To(int64(3)),
-		SecurityContext: &v1.PodSecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To(int64(65532)), RunAsGroup: ptr.To(int64(65532)), FSGroup: ptr.To(int64(65532)), SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault}},
+		SecurityContext: &v1.PodSecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To(int64(p.UID)), RunAsGroup: ptr.To(int64(p.GID)), FSGroup: ptr.To(int64(p.GID)), SeccompProfile: seccomp},
 		Volumes:         volumes, Containers: []v1.Container{{
-			Name: "runner", Image: p.Image, Command: []string{bin, "tls", i.ID}, VolumeMounts: mounts,
+			Name: "runner", Image: p.Image, WorkingDir: p.WorkDir, Command: []string{bin}, Args: args, VolumeMounts: mounts,
 			Resources:       v1.ResourceRequirements{Limits: resources, Requests: resources},
 			SecurityContext: &v1.SecurityContext{AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), Capabilities: &v1.Capabilities{Drop: []v1.Capability{"ALL"}}},
 		}},
@@ -255,5 +275,9 @@ func (r *Runtime) manifest(i kitebox.Instance) *v1.Pod {
 	if p.RuntimeClass != "" {
 		spec.RuntimeClassName = &p.RuntimeClass
 	}
-	return &v1.Pod{ObjectMeta: meta.ObjectMeta{Name: name, Labels: map[string]string{label: i.ID, "kitebox.io/role": "sandbox"}}, Spec: spec}
+	labels := map[string]string{label: i.ID, "kitebox.io/role": "sandbox"}
+	if p.Network != "none" {
+		labels["kitebox.io/network"] = p.Network
+	}
+	return &v1.Pod{ObjectMeta: meta.ObjectMeta{Name: name, Labels: labels}, Spec: spec}
 }

@@ -7,7 +7,7 @@
 1. 集群 CNI 必须实际执行 NetworkPolicy。控制服务所在命名空间设置标签 `kitebox.io/control=true`，控制服务 Pod 设置 `app=kiteboxd`。工作负载命名空间只允许受信控制服务管理，禁止其他租户在其中创建资源或网络策略。
 2. 将 [隔离策略](../deploy/isolation.yaml) 和 [Role](../deploy/rbac.yaml) 应用到工作负载命名空间。用该命名空间内的 RoleBinding 授权控制服务的 ServiceAccount。控制服务无需读取 Secret 或使用 pods/exec。Secret 写入权限用于实例 TLS 证书，实例删除后由 Kubernetes 依据 ownerReference 清理。
 3. 按租户信任等级准备 RuntimeClass、节点进程数上限、存储配额和镜像拉取策略。策略具有叠加语义。必须核对其他策略没有额外放行，并在目标集群实测出网和横向隔离。
-4. 执行 `make cluster`。将 `bin/kiteboxd-linux` 作为控制服务入口，将同架构的 `bin/kitebox-runner` 放入受信镜像的 `/kitebox-runner`，也可放在只读、按版本发布的 PVC 根目录，文件名为 `kitebox-runner`。同一个可执行文件可供多个沙箱只读共享。工作负载以 UID/GID 65532 启动，不挂载 ServiceAccount Token。
+4. 执行 `make cluster`。将 `bin/kiteboxd-linux` 作为控制服务入口，将同架构的 `bin/kitebox-runner` 放入受信镜像的 `/kitebox-runner`，也可放在只读、按版本发布的 PVC 根目录，文件名为 `kitebox-runner`。同一个可执行文件可供多个沙箱只读共享。工作负载默认以 UID/GID 65532 启动，不挂载 ServiceAccount Token。
 5. 指定独立 PostgreSQL 数据库或 schema，控制面副本共享 `KITEBOX_DB`。首次启动需要建表授权。连接生产库时启用证书验证。所有副本共享强随机的 `KITEBOX_CLUSTER_KEY`，至少 32 字节，只注入控制服务。变更签名密钥前先排空旧会话。
 
 ## 配置差异
@@ -23,6 +23,12 @@
 | `storage_class` | 启用保留工作区时必填。PVC 使用 ReadWriteOnce，申请规格中的磁盘容量 |
 
 默认工作区使用 emptyDir，CPU、内存和临时存储由资源请求与限制共同约束。Pod 最长运行 24 小时，短租约由控制服务回收。集群运行时不支持相应隔离等级时，不会退回普通容器。
+
+## 按规格启用的能力
+
+- 保留 `kitebox-isolation` 的默认拒绝规则。`network` 省略或为 `none` 时不设置网络标签。对于 `network: web`，在工作负载命名空间另行应用 [egress.yaml](../deploy/egress.yaml)。按实际 DNS 标签、集群网段和出口要求调整规则。仅允许访问指定模型服务时，可将目标限制为受控出口代理，并在 `env` 中设置无凭据的 `HTTPS_PROXY`。
+- `ports` 只控制通过 Runner 访问的回环 HTTP 和 WebSocket 服务。保持 Pod 入站规则仅放行控制服务到 8443。额外只读卷来自工作负载命名空间中预置的 PVC，需确认访问模式、权限和可调度节点。
+- 需要 bubblewrap 时，先将 [bwrap.json](../deploy/bwrap.json) 部署到候选节点的 `/var/lib/kubelet/seccomp/deploy/bwrap.json`（使用默认 kubelet 根目录时），再设置 `seccomp_profile: deploy/bwrap.json`。KiteBox 使用 `Localhost` 类型，缺少配置时 Pod 无法启动。控制服务无需写入节点。该文件基于 [Moby 的默认策略](https://github.com/moby/profiles/blob/a0fa70805f742f7da15b367770d802ea2a86c68b/seccomp/default.json)（Apache-2.0），按无额外能力的 Linux amd64/arm64 容器调整，允许创建用户命名空间和 bubblewrap 所需的挂载操作。仍然禁止提权，保留只读根文件系统并丢弃全部 Linux capabilities。
 
 ## 验收范围
 
