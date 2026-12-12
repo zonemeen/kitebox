@@ -1,0 +1,31 @@
+# Kubernetes 部署说明
+
+集群版使用与单机版相同的 HTTP API。控制服务运行在受信命名空间，沙箱运行在独立的工作负载命名空间。控制服务需要通过集群私网访问 Pod 的 8443 端口。
+
+## 运行前提
+
+1. 集群 CNI 必须实际执行 NetworkPolicy。控制服务所在命名空间设置标签 `kitebox.io/control=true`，控制服务 Pod 设置 `app=kiteboxd`。工作负载命名空间只允许受信控制服务管理，禁止其他租户在其中创建资源或网络策略。
+2. 将 [隔离策略](../deploy/isolation.yaml) 和 [Role](../deploy/rbac.yaml) 应用到工作负载命名空间。用该命名空间内的 RoleBinding 授权控制服务的 ServiceAccount。控制服务无需读取 Secret 或使用 pods/exec。Secret 写入权限用于实例 TLS 证书，实例删除后由 Kubernetes 依据 ownerReference 清理。
+3. 按租户信任等级准备 RuntimeClass、节点进程数上限、存储配额和镜像拉取策略。策略具有叠加语义。必须核对其他策略没有额外放行，并在目标集群实测出网和横向隔离。
+4. 执行 `make cluster`。将 `bin/kiteboxd-linux` 作为控制服务入口，将同架构的 `bin/kitebox-runner` 放入受信镜像的 `/kitebox-runner`，也可放在只读、按版本发布的 PVC 根目录，文件名为 `kitebox-runner`。同一个可执行文件可供多个沙箱只读共享。工作负载以 UID/GID 65532 启动，不挂载 ServiceAccount Token。
+5. 指定独立 PostgreSQL 数据库或 schema，控制面副本共享 `KITEBOX_DB`。首次启动需要建表授权。连接生产库时启用证书验证。所有副本共享强随机的 `KITEBOX_CLUSTER_KEY`，至少 32 字节，只注入控制服务。变更签名密钥前先排空旧会话。
+
+## 配置差异
+
+以 [单机配置](../kitebox.json) 为起点，在顶层配置以下字段。配置中的路径指向控制服务容器内的受信文件。
+
+| 字段 | 用途 |
+|---|---|
+| `namespace` | 工作负载命名空间。设置后启用 Kubernetes，未编译该适配器时启动失败 |
+| `listen`、`cert`、`key` | 例如 `:8090` 及相应服务端证书和私钥路径 |
+| `client_ca` | 使用工作负载身份时指定客户端 CA，并在租户中以 `identity` 替换 `token_env` |
+| `runner_claim` | 可选。只读执行器 PVC，挂载到 `/kitebox`。省略时使用镜像内执行器 |
+| `storage_class` | 启用保留工作区时必填。PVC 使用 ReadWriteOnce，申请规格中的磁盘容量 |
+
+默认工作区使用 emptyDir，CPU、内存和临时存储由资源请求与限制共同约束。Pod 最长运行 24 小时，短租约由控制服务回收。集群运行时不支持相应隔离等级时，不会退回普通容器。
+
+## 验收范围
+
+`make test-cluster` 使用本机 Docker Desktop、kubectl、OpenSSL、Go 和 hostpath 存储类。测试进程通过临时 ServiceAccount 权限访问真实 Kubernetes API，使用两个独立连接池连接临时 PostgreSQL，通过端口转发建立两个控制实例到 Runner 的双向 TLS 连接。测试不需要企业环境或模型密钥。
+
+这项测试覆盖创建、配额、重复申请、续租冲突、命令执行、回收和同卷重挂。目标集群的 CNI 强制隔离、RuntimeClass、私有镜像仓库、生产存储故障和容量上限需要在部署环境验证。

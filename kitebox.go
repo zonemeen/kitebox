@@ -1,0 +1,321 @@
+// Package kitebox manages tenant-scoped, leased sandboxes. Runtime adapters
+// supply compute isolation, while the manager owns the durable lifecycle.
+package kitebox
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"kitebox/internal/wire"
+)
+
+var (
+	ErrConflict    = errors.New("operation conflicts with existing state")
+	ErrInvalid     = errors.New("invalid request")
+	ErrQuota       = errors.New("quota exceeded")
+	ErrMissing     = errors.New("not found")
+	ErrGone        = errors.New("runtime instance is gone")
+	ErrPending     = errors.New("instance not ready")
+	ErrUnavailable = errors.New("runtime unavailable")
+)
+
+const (
+	Provisioning = "Provisioning"
+	Ready        = "Ready"
+	Unavailable  = "Unavailable"
+	Terminating  = "Terminating"
+	Terminated   = "Terminated"
+	MaxLife      = 24 * time.Hour
+)
+
+type Profile struct {
+	Image        string `json:"image"`
+	CPUMillis    int    `json:"cpu_millis"`
+	MemoryMiB    int    `json:"memory_mib"`
+	DiskMiB      int    `json:"disk_mib"`
+	RuntimeClass string `json:"runtime_class,omitempty"`
+}
+
+type Tenant struct {
+	Name           string             `json:"name"`
+	Limit          int                `json:"limit"`
+	WorkspaceLimit int                `json:"workspace_limit,omitempty"`
+	Profiles       map[string]Profile `json:"profiles"`
+}
+
+type CreateRequest struct {
+	Profile   string `json:"profile"`
+	TTL       int    `json:"ttl_seconds"`
+	Workspace string `json:"workspace,omitempty"`
+}
+
+type Sandbox struct {
+	ID        string `json:"id"`
+	Profile   string `json:"profile"`
+	Workspace string `json:"workspace,omitempty"`
+	State     string `json:"state"`
+	Reason    string `json:"reason,omitempty"`
+	Created   int64  `json:"created_at"`
+	Expires   int64  `json:"expires_at"`
+	Version   int64  `json:"version"`
+}
+
+// Instance is immutable for a sandbox ID. A fresh environment always gets a
+// fresh ID, even if the caller retains and reattaches a workspace.
+type Instance struct {
+	ID, UID, Volume string
+	Profile         Profile
+}
+
+type Runtime interface {
+	// Ensure is idempotent by ID. Never replace a missing bound UID.
+	Ensure(context.Context, Instance) (string, error)
+	Connect(context.Context, Instance) (*grpc.ClientConn, error)
+	// Destroy returns nil only after confirming absence.
+	Destroy(context.Context, Instance) error
+	Release(context.Context, string) error
+}
+
+type Manager struct {
+	db    *sql.DB
+	rt    Runtime
+	wake  chan struct{}
+	mu    sync.Mutex
+	conns map[string]*grpc.ClientConn
+}
+
+func New(db *sql.DB, rt Runtime) *Manager {
+	return &Manager{db: db, rt: rt, wake: make(chan struct{}, 1), conns: make(map[string]*grpc.ClientConn)}
+}
+
+var name = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
+var image = regexp.MustCompile(`^[a-z0-9][a-zA-Z0-9./:_-]*@sha256:[0-9a-f]{64}$`)
+
+func (t Tenant) Validate() error {
+	if !name.MatchString(t.Name) || t.Limit < 1 || t.WorkspaceLimit < 0 || len(t.Profiles) == 0 {
+		return ErrInvalid
+	}
+	for key, p := range t.Profiles {
+		if !name.MatchString(key) || !image.MatchString(p.Image) ||
+			p.CPUMillis < 10 || p.CPUMillis > 128000 ||
+			p.MemoryMiB < 64 || p.MemoryMiB > 1048576 ||
+			p.DiskMiB < 1 || p.DiskMiB > 1048576 ||
+			(p.RuntimeClass != "" && !name.MatchString(p.RuntimeClass)) {
+			return ErrInvalid
+		}
+	}
+	return nil
+}
+
+func newID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func hash(v any) string { b, _ := json.Marshal(v); return fmt.Sprintf("%x", sha256.Sum256(b)) }
+func (m *Manager) signal() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run performs work outside SQL transactions. Any replica may resume an
+// expired claim. The version check prevents late results overwriting a delete.
+func (m *Manager) Run(ctx context.Context) {
+	defer func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, c := range m.conns {
+			c.Close()
+		}
+	}()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	prune := time.NewTicker(time.Minute)
+	defer prune.Stop()
+	for {
+		if err := m.reconcile(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("reconcile", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		case <-prune.C:
+			m.prune(ctx)
+		case <-m.wake:
+		}
+	}
+}
+
+func (m *Manager) reconcile(ctx context.Context) error {
+	now := time.Now().Unix()
+	_, err := m.db.ExecContext(ctx, `UPDATE boxes SET state='Terminating', reason='expired', version=version+1, due=0
+	WHERE expires<=$1 AND state IN ('Ready','Provisioning','Unavailable')`, now)
+	if err != nil {
+		return err
+	}
+	rows, err := m.db.QueryContext(ctx, `SELECT id FROM boxes WHERE state<>'Terminated' AND due<=$1 AND claimed<=$1 ORDER BY due LIMIT 32`, now)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	var wg sync.WaitGroup
+	workers := make(chan struct{}, 8)
+	for _, id := range ids {
+		workers <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-workers }()
+			if err := m.step(ctx, id); err != nil && ctx.Err() == nil {
+				slog.Error("sandbox reconcile", "id", id, "error", err)
+			}
+		})
+	}
+	wg.Wait()
+	return nil
+}
+
+func (m *Manager) step(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	now := time.Now().Unix()
+	b, err := scan(m.db.QueryRowContext(ctx, `UPDATE boxes SET claimed=$1 WHERE id=$2 AND claimed<=$3 AND due<=$3 AND state<>'Terminated' RETURNING `+fields, now+20, id, now))
+	if errors.Is(err, ErrMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	state, reason := b.State, b.Reason
+	delay := int64(1)
+	if state == Terminating {
+		m.disconnect(id)
+		err = m.rt.Destroy(ctx, b.instance)
+		if err == nil {
+			state = Terminated
+		}
+	} else {
+		if state == Provisioning || state == Unavailable {
+			var uid string
+			uid, err = m.rt.Ensure(ctx, b.instance)
+			if uid != "" {
+				b.instance.UID = uid
+			}
+		}
+		var c wire.RunnerClient
+		if err == nil {
+			c, err = m.client(ctx, b.instance)
+		}
+		if err == nil {
+			probe, stop := context.WithTimeout(ctx, 3*time.Second)
+			var resp *wire.Key
+			resp, err = c.Check(probe, &wire.Empty{}, grpc.WaitForReady(true))
+			stop()
+			if err == nil && resp.Id != b.ID {
+				err = ErrGone
+			}
+		}
+		switch {
+		case err == nil:
+			state, delay = Ready, 10
+			m.collect(ctx, id, c)
+		case errors.Is(err, ErrGone):
+			state, reason = Terminating, "instance_lost"
+		case state == Provisioning && now-b.Created >= 120:
+			state, reason = Terminating, "startup_timeout"
+		case state != Provisioning:
+			state = Unavailable
+			m.disconnect(id)
+		}
+	}
+	if err != nil && !errors.Is(err, ErrPending) && !errors.Is(err, ErrGone) {
+		slog.Warn("runtime operation pending", "id", id, "state", state, "error", err)
+	}
+	return m.finish(b, state, reason, delay)
+}
+
+// Another replica may have deleted a sandbox for which we still hold a stream.
+func (m *Manager) prune(ctx context.Context) {
+	m.mu.Lock()
+	stale := make(map[string]bool, len(m.conns))
+	for id := range m.conns {
+		stale[id] = true
+	}
+	m.mu.Unlock()
+	if len(stale) == 0 {
+		return
+	}
+	rows, err := m.db.QueryContext(ctx, "SELECT id FROM boxes WHERE state<>'Terminated'")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			return
+		}
+		delete(stale, id)
+	}
+	if rows.Err() == nil {
+		for id := range stale {
+			m.disconnect(id)
+		}
+	}
+}
+
+func (m *Manager) client(ctx context.Context, i Instance) (wire.RunnerClient, error) {
+	m.mu.Lock()
+	c := m.conns[i.ID]
+	m.mu.Unlock()
+	if c != nil {
+		return wire.NewRunnerClient(c), nil
+	}
+	conn, err := m.rt.Connect(ctx, i)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing := m.conns[i.ID]; existing != nil {
+		conn.Close()
+		return wire.NewRunnerClient(existing), nil
+	}
+	m.conns[i.ID] = conn
+	return wire.NewRunnerClient(conn), nil
+}
+
+func (m *Manager) disconnect(id string) {
+	m.mu.Lock()
+	c := m.conns[id]
+	delete(m.conns, id)
+	m.mu.Unlock()
+	if c != nil {
+		c.Close()
+	}
+}

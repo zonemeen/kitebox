@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kitebox-isolation
+spec:
+  podSelector:
+    matchLabels:
+      kitebox.io/role: sandbox
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kitebox.io/control: "true"
+          podSelector:
+            matchLabels:
+              app: kiteboxd
+      ports:
+        - protocol: TCP
+          port: 8443
+  egress: []

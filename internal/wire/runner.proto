@@ -1,0 +1,48 @@
+syntax = "proto3";
+package kitebox.v1;
+option go_package = "kitebox/internal/wire";
+
+service Runner {
+  rpc Check(Empty) returns (Key);
+  rpc Start(Command) returns (Result);
+  rpc Status(Key) returns (Result);
+  rpc Cancel(Key) returns (Result);
+  rpc Follow(Cursor) returns (stream Event);
+  rpc Read(Key) returns (stream Chunk);
+  rpc Write(stream Chunk) returns (Empty);
+  rpc List(Key) returns (Listing);
+  rpc Remove(Key) returns (Empty);
+}
+
+message Empty {}
+message Key { string id = 1; }
+message Command {
+  string id = 1;
+  repeated string argv = 2;
+  int32 timeout = 3;
+}
+message Result {
+  string id = 1;
+  string state = 2;
+  optional int32 exit_code = 3;
+}
+message Cursor {
+  string id = 1;
+  uint64 after = 2;
+}
+message Event {
+  uint64 seq = 1;
+  string stream = 2;
+  bytes data = 3;
+  Result result = 4;
+}
+message Chunk {
+  string path = 1;
+  bytes data = 2;
+}
+message Entry {
+  string name = 1;
+  int64 size = 2;
+  bool directory = 3;
+}
+message Listing { repeated Entry entries = 1; }

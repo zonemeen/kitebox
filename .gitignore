@@ -1,0 +1,6 @@
+/bin/
+/.kitebox/
+*.db
+*.db-shm
+*.db-wal
+.env

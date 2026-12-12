@@ -1,0 +1,167 @@
+// Package docker uses the Docker CLI so local contexts and rootless daemons work
+// without exposing the daemon socket to a workload.
+package docker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os/exec"
+	"strings"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"kitebox"
+)
+
+type Runtime struct {
+	Runner  string
+	Context string
+}
+
+const executable = "/kitebox-runner"
+
+func (d Runtime) command(ctx context.Context, args ...string) *exec.Cmd {
+	if d.Context != "" {
+		args = append([]string{"--context", d.Context}, args...)
+	}
+	return exec.CommandContext(ctx, "docker", args...)
+}
+
+func (d Runtime) do(ctx context.Context, args ...string) (string, error) {
+	out, err := d.command(ctx, args...).Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			msg := string(exit.Stderr)
+			if strings.Contains(msg, "No such container") || strings.Contains(msg, "No such object") || strings.Contains(msg, "no such volume") {
+				return "", kitebox.ErrGone
+			}
+			return "", fmt.Errorf("docker %s: %.300s", args[0], strings.TrimSpace(msg))
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (d Runtime) inspect(ctx context.Context, i kitebox.Instance) (string, error) {
+	out, err := d.do(ctx, "container", "inspect", "--format", `{{.Id}} {{index .Config.Labels "kitebox.id"}} {{.State.Running}}`, "kitebox-"+i.ID)
+	if err != nil {
+		return "", err
+	}
+	parts := strings.Fields(out)
+	if len(parts) != 3 || parts[1] != i.ID || (i.UID != "" && parts[0] != i.UID) {
+		return "", kitebox.ErrConflict
+	}
+	if parts[2] != "true" {
+		return parts[0], kitebox.ErrPending
+	}
+	return parts[0], nil
+}
+
+func (d Runtime) Ensure(ctx context.Context, i kitebox.Instance) (string, error) {
+	uid, err := d.inspect(ctx, i)
+	if !errors.Is(err, kitebox.ErrGone) || i.UID != "" {
+		return uid, err
+	}
+	p := i.Profile
+	// Dockerfile VOLUME would silently add unbounded writable mounts.
+	n, err := d.do(ctx, "image", "inspect", "--format", "{{len .Config.Volumes}}", p.Image)
+	if err != nil {
+		return "", err
+	}
+	if n != "0" {
+		return "", fmt.Errorf("image declares unmanaged volumes")
+	}
+	base := []string{"run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--mount", "type=bind,src=" + d.Runner + ",dst=" + executable + ",readonly", "--entrypoint", executable}
+	if p.RuntimeClass != "" {
+		base = append(base, "--runtime", p.RuntimeClass)
+	}
+	args := append([]string{}, base...)
+	if i.Volume != "" {
+		v := "kitebox-" + i.Volume
+		label, err := d.do(ctx, "volume", "inspect", "--format", `{{index .Labels "kitebox.volume"}}`, v)
+		if errors.Is(err, kitebox.ErrGone) {
+			if _, err = d.do(ctx, "volume", "create", "--label", "kitebox.volume="+i.Volume, v); err != nil {
+				return "", err
+			}
+		} else if err != nil {
+			return "", err
+		} else if label != i.Volume {
+			return "", kitebox.ErrConflict
+		}
+		mount := "type=volume,src=" + v + ",dst=/work,volume-nocopy"
+		init := append(base, "--cap-add=CHOWN", "--user=0", "--mount", mount, p.Image, "init-volume")
+		if _, err = d.do(ctx, init...); err != nil {
+			return "", err
+		}
+		args = append(args, "--mount", mount)
+	} else {
+		args = append(args, "--tmpfs", fmt.Sprintf("/work:rw,nosuid,nodev,uid=65532,gid=65532,mode=0700,size=%dm", p.DiskMiB))
+	}
+	args = append(args, "--detach", "--init", "--name=kitebox-"+i.ID, "--label=kitebox.id="+i.ID,
+		"--user=65532:65532", "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,size=32m,mode=1777",
+		fmt.Sprintf("--cpus=%.3f", float64(p.CPUMillis)/1000), fmt.Sprintf("--memory=%dm", p.MemoryMiB),
+		"--log-driver=none", p.Image, "local", i.ID)
+	return d.do(ctx, args...)
+}
+
+func (d Runtime) Destroy(ctx context.Context, i kitebox.Instance) error {
+	uid, err := d.inspect(ctx, i)
+	if errors.Is(err, kitebox.ErrGone) {
+		return nil
+	}
+	if err != nil && !errors.Is(err, kitebox.ErrPending) {
+		return err
+	}
+	if _, err = d.do(ctx, "container", "stop", "--time=2", uid); err != nil && !errors.Is(err, kitebox.ErrGone) {
+		return err
+	}
+	_, err = d.inspect(ctx, i)
+	if errors.Is(err, kitebox.ErrGone) {
+		return nil
+	}
+	return kitebox.ErrPending
+}
+
+func (d Runtime) Release(ctx context.Context, vol string) error {
+	v := "kitebox-" + vol
+	label, err := d.do(ctx, "volume", "inspect", "--format", `{{index .Labels "kitebox.volume"}}`, v)
+	if errors.Is(err, kitebox.ErrGone) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if label != vol {
+		return kitebox.ErrConflict
+	}
+	_, err = d.do(ctx, "volume", "rm", v)
+	return err
+}
+
+func (d Runtime) Connect(_ context.Context, i kitebox.Instance) (*grpc.ClientConn, error) {
+	// One private full-duplex Docker exec stream per sandbox, shared by all RPCs.
+	dial := func(ctx context.Context, _ string) (net.Conn, error) {
+		front, back := net.Pipe()
+		cmd := d.command(context.Background(), "exec", "-i", i.UID, executable, "connect")
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			back.Close()
+			front.Close()
+			return nil, err
+		}
+		cmd.Stdout = back
+		if err := cmd.Start(); err != nil {
+			back.Close()
+			front.Close()
+			return nil, err
+		}
+		go func() { _, _ = io.Copy(stdin, back); stdin.Close() }()
+		go func() { _ = cmd.Wait(); back.Close() }()
+		return front, nil
+	}
+	return grpc.NewClient("passthrough:///"+i.ID, grpc.WithContextDialer(dial), grpc.WithTransportCredentials(insecure.NewCredentials()))
+}

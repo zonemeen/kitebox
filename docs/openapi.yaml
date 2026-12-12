@@ -1,0 +1,236 @@
+openapi: 3.1.0
+info:
+  title: KiteBox
+  version: 1.0.0
+  description: 由认证身份确定租户。时间戳为 Unix 秒，文件路径相对工作区。
+security:
+  - bearer: []
+  - workload: []
+paths:
+  /v1/sandboxes:
+    post:
+      operationId: createSandbox
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [profile, ttl_seconds]
+              properties:
+                profile: {type: string}
+                ttl_seconds: {type: integer, minimum: 1, maximum: 86400}
+                workspace: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$'}
+      responses:
+        '202': {$ref: '#/components/responses/Box'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listSandboxes
+      parameters:
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+        - {in: query, name: offset, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        '200':
+          description: 本租户实例，按创建时间倒序，含已终止记录
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Sandbox'}}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+    get:
+      operationId: getSandbox
+      responses:
+        '200': {$ref: '#/components/responses/Box'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: terminateSandbox
+      responses:
+        '202': {description: 已受理，查询到 Terminated 后确认回收}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/renew:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+    post:
+      operationId: renewSandbox
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expires_at, version]
+              properties:
+                expires_at: {type: integer, format: int64, description: 不晚于创建后 24 小时}
+                version: {type: integer, format: int64}
+      responses:
+        '200': {$ref: '#/components/responses/Box'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/executions:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+    post:
+      operationId: startExecution
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [argv, timeout_seconds]
+              properties:
+                argv: {type: array, minItems: 1, items: {type: string}}
+                timeout_seconds: {type: integer, minimum: 1, maximum: 86400}
+      responses:
+        '202': {$ref: '#/components/responses/Execution'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/executions/{run}:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+      - $ref: '#/components/parameters/Run'
+    get:
+      operationId: getExecution
+      responses:
+        '200': {$ref: '#/components/responses/Execution'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: cancelExecution
+      description: 发送取消，进程实际退出后状态变为 canceled
+      responses:
+        '200': {$ref: '#/components/responses/Execution'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/executions/{run}/events:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+      - $ref: '#/components/parameters/Run'
+    get:
+      operationId: followExecution
+      parameters:
+        - {name: Last-Event-ID, in: header, schema: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: SSE 序号从 1 开始，stdout 和 stderr 的 data 为 Base64。gap 序号是最后一个丢失的序号，result 携带执行结果。
+          content:
+            text/event-stream:
+              schema: {type: string}
+        '204': {description: 已读完全部事件}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/files:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+      - {name: path, in: query, required: true, schema: {type: string}}
+    put:
+      operationId: uploadFile
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: {schema: {type: string, format: binary}}
+      responses:
+        '204': {description: 上传并原子替换，单文件最多 64 MiB}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: downloadFile
+      responses:
+        '200':
+          description: 文件字节流
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: removeFile
+      responses:
+        '204': {description: 已删除文件或空目录}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/entries:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+    get:
+      operationId: listDirectory
+      parameters:
+        - {name: path, in: query, schema: {type: string, default: "."}}
+      responses:
+        '200':
+          description: 直接子项，最多 1000 项
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        size: {type: integer, default: 0}
+                        directory: {type: boolean, default: false}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/workspaces/{name}:
+    delete:
+      operationId: releaseWorkspace
+      parameters:
+        - {name: name, in: path, required: true, schema: {type: string}}
+      responses:
+        '204': {description: 已确认卷不存在}
+        '409': {description: 工作区仍占用或正在释放，pending 时用相同路径重试}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+    workload: {type: mutualTLS}
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, minLength: 1, maxLength: 128}
+    Box: {name: box, in: path, required: true, schema: {type: string}}
+    Run: {name: run, in: path, required: true, schema: {type: string}}
+  responses:
+    Error:
+      description: 400 参数错误，401 未认证，404 不存在或无权访问，409 状态冲突，413 请求过大，429 超限，503 暂不可用
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: {type: string}
+    Box:
+      description: 沙箱当前状态
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Sandbox'}
+    Execution:
+      description: 执行当前状态
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Execution'}
+  schemas:
+    Sandbox:
+      type: object
+      required: [id, profile, state, created_at, expires_at, version]
+      properties:
+        id: {type: string}
+        profile: {type: string}
+        workspace: {type: string}
+        state: {enum: [Provisioning, Ready, Unavailable, Terminating, Terminated]}
+        reason: {type: string}
+        version: {type: integer}
+        created_at: {type: integer, format: int64}
+        expires_at: {type: integer, format: int64}
+    Execution:
+      type: object
+      required: [id, state]
+      properties:
+        id: {type: string}
+        state: {enum: [dispatching, running, exited, canceled, timed_out, failed, rejected, unknown]}
+        exit_code: {type: integer}
