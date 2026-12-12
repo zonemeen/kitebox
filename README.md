@@ -97,3 +97,7 @@ kill "$controller"
 | `make test-cluster` | 仅使用 Docker Desktop 的 `docker-desktop` 集群，创建临时命名空间和 PostgreSQL，验证双副本与双向 TLS，退出后清理 |
 
 核心逻辑在 [kitebox.go](kitebox.go)、[store.go](store.go)、[execution.go](execution.go) 和 [http.go](http.go)。运行时适配器与沙箱内执行器在 `internal/`，进程入口在 `cmd/`。内部协议源文件为 [runner.proto](internal/wire/runner.proto)，生成的 Go 文件随源码提供。
+
+## 开源许可证
+
+KiteBox 采用 [Apache License 2.0](LICENSE)。
