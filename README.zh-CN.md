@@ -15,7 +15,19 @@ KiteBox 是面向 AI Agent 的轻量级沙箱框架，为每个任务提供有�
 
 ## 本地启动
 
-启动本机 Docker Engine（Linux 容器），准备 curl、jq 和 OpenSSL。到 [GitHub Releases](https://github.com/zonemeen/kitebox/releases/latest) 下载 `kitebox-系统-架构.tar.gz`，解压后进入同名目录。macOS 选 `darwin`，Linux 选 `linux`，Apple 芯片或 64 位 ARM 选 `arm64`，Intel 或 AMD 选 `amd64`。
+在 macOS 或 Linux 上启动本机 Docker Engine（Linux 容器），准备 curl、jq 和 OpenSSL。运行[安装脚本](install.sh)即可启动控制服务。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zonemeen/kitebox/main/install.sh | sh
+export KITEBOX_TOKEN="$(cat "$HOME/.kitebox/token")"
+```
+
+脚本自动选择并校验 v0.1.0 发布包，安装到 `~/.kitebox`，准备 Python 镜像并等待 `http://127.0.0.1:8090` 就绪。用脚本输出的 `kill` 命令停止服务。再次运行会复用配置和令牌。默认 Docker 配置适用于可信代码。
+
+<details>
+<summary>手动安装或从源码构建</summary>
+
+到 [GitHub Releases](https://github.com/zonemeen/kitebox/releases/latest) 下载 `kitebox-系统-架构.tar.gz`，解压后进入同名目录。macOS 选 `darwin`，Linux 选 `linux`，Apple 芯片或 64 位 ARM 选 `arm64`，Intel 或 AMD 选 `amd64`。
 
 压缩包包含控制服务、Linux Runner 和默认配置，无需安装 Go。从源码构建时，在仓库根目录先运行 `make build`（需要 Go 1.26+ 和 Make）。
 
@@ -27,6 +39,10 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 controller=$!
 curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8090/readyz
 ```
+
+手动启动后可用 `kill "$controller"` 停止服务。
+
+</details>
 
 ### Python 和 TypeScript SDK
 
@@ -64,11 +80,25 @@ try {
 }
 ```
 
-`create` 默认使用 `python` 规格，租期 300 秒，等待沙箱就绪后返回。用 `run(argv)` 执行其他命令，默认超时 30 秒。结果包含 `state`、`stdout`、`stderr` 和退出码（Python 为 `exit_code`，TypeScript 为 `exitCode`）。用 `write_file` / `read_file` 或 `writeFile` / `readFile` 传输字节。示例结束时会回收沙箱，停止本地控制服务可执行 `kill "$controller"`。
+`create` 默认使用 `python` 规格，租期 300 秒，等待沙箱就绪后返回。用 `run(argv)` 执行其他命令，默认超时 30 秒。结果包含 `state`、`stdout`、`stderr` 和退出码（Python 为 `exit_code`，TypeScript 为 `exitCode`）。用 `write_file` / `read_file` 或 `writeFile` / `readFile` 传输字节。示例结束时会回收沙箱。
+
+### 运行示例
+
+安装对应 SDK 后，在仓库根目录运行 [examples](examples/) 中的示例。`run_code` 默认输出 `55`，也可以把 Agent 生成的 Python 代码作为第一个参数传入。`file_processing` 上传订单 CSV，在沙箱中计算总额并取回 `{"total": 22}`。
+
+```sh
+# Python
+python3 examples/python/run_code.py
+python3 examples/python/file_processing.py
+
+# TypeScript
+pnpm dlx tsx examples/typescript/run_code.ts
+pnpm dlx tsx examples/typescript/file_processing.ts
+```
 
 ### curl 示例
 
-默认监听 `127.0.0.1:8090`。在同一终端创建一个租期为 5 分钟的沙箱，上传文件，用 Python 将内容转为大写，然后销毁沙箱并停止控制服务。每轮使用新的幂等键，重试同一次请求时沿用原键。
+默认监听 `127.0.0.1:8090`。在同一终端创建一个租期为 5 分钟的沙箱，上传文件，用 Python 将内容转为大写，然后销毁沙箱。每轮使用新的幂等键，重试同一次请求时沿用原键。
 
 ```sh
 base=http://127.0.0.1:8090/v1
@@ -95,7 +125,6 @@ kb_request -N "$box/executions/$run/events"
 kb_request "$box/executions/$run"
 kb_request -X DELETE "$box"
 kb_wait Terminated
-kill "$controller"
 ```
 
 输出流中 stdout 的 `data` 为 Base64，解码结果是 `HELLO KITEBOX` 和换行。正常结束时 `state` 为 `exited`，`exit_code` 为 0。停止控制服务不会清空实例或状态库，重启后会接管原租约。新沙箱的 Runner 在控制服务离线期间仍会按已确认的租约退出。

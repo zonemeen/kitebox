@@ -17,7 +17,19 @@ The `kiteboxd` controller manages authentication, leases, quotas, and cleanup. E
 
 ## Local quickstart
 
-Start a local Docker Engine with Linux containers and have curl, jq, and OpenSSL available. Download `kitebox-OS-ARCH.tar.gz` from [GitHub Releases](https://github.com/zonemeen/kitebox/releases/latest), extract it, and enter the extracted directory. Choose `darwin` for macOS or `linux` for Linux, and `arm64` for Apple silicon or 64-bit ARM, or `amd64` for Intel or AMD.
+On macOS or Linux, start Docker Engine with Linux containers and have curl, jq, and OpenSSL available. Run the [installer](install.sh) to start the controller.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zonemeen/kitebox/main/install.sh | sh
+export KITEBOX_TOKEN="$(cat "$HOME/.kitebox/token")"
+```
+
+The script selects and verifies the v0.1.0 archive, installs it in `~/.kitebox`, prepares the Python image, and waits for `http://127.0.0.1:8090` to become ready. Stop the controller with the printed `kill` command. Running the script again reuses your configuration and token. Use the default Docker setup for trusted code.
+
+<details>
+<summary>Manual installation or source build</summary>
+
+Download `kitebox-OS-ARCH.tar.gz` from [GitHub Releases](https://github.com/zonemeen/kitebox/releases/latest), extract it, and enter the extracted directory. Choose `darwin` for macOS or `linux` for Linux, and `arm64` for Apple silicon or 64-bit ARM, or `amd64` for Intel or AMD.
 
 Each archive includes the controller, Linux Runner, and default configuration. No Go installation is needed. To build from source, run `make build` in the repository root first (Go 1.26+ and Make).
 
@@ -29,6 +41,10 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 controller=$!
 curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8090/readyz
 ```
+
+Stop a manually started controller with `kill "$controller"`.
+
+</details>
 
 ### Python and TypeScript SDKs
 
@@ -66,11 +82,25 @@ try {
 }
 ```
 
-`create` waits for a ready sandbox with the `python` profile and a 300-second lease by default. Use `run(argv)` for other commands. The default execution timeout is 30 seconds. Results include `state`, `stdout`, `stderr`, and `exit_code` (Python) or `exitCode` (TypeScript). Transfer bytes with `write_file` / `read_file` or `writeFile` / `readFile`. Both examples clean up the sandbox. Run `kill "$controller"` to stop the local controller when finished.
+`create` waits for a ready sandbox with the `python` profile and a 300-second lease by default. Use `run(argv)` for other commands. The default execution timeout is 30 seconds. Results include `state`, `stdout`, `stderr`, and `exit_code` (Python) or `exitCode` (TypeScript). Transfer bytes with `write_file` / `read_file` or `writeFile` / `readFile`. Both examples clean up the sandbox.
+
+### Run the examples
+
+After installing your SDK, run the [examples](examples/) from the repository root. `run_code` prints `55` by default or accepts your agent’s Python source as its first argument. `file_processing` uploads a CSV of orders, computes the total in the sandbox, and downloads `{"total": 22}`.
+
+```sh
+# Python
+python3 examples/python/run_code.py
+python3 examples/python/file_processing.py
+
+# TypeScript
+pnpm dlx tsx examples/typescript/run_code.ts
+pnpm dlx tsx examples/typescript/file_processing.ts
+```
 
 ### curl example
 
-The controller listens on `127.0.0.1:8090` by default. In the same terminal, create a sandbox with a five-minute lease, upload a file, and use Python to convert its contents to uppercase. The last commands delete the sandbox and stop the controller. Use a fresh idempotency key for each new operation and reuse the original key when retrying it.
+The controller listens on `127.0.0.1:8090` by default. In the same terminal, create a sandbox with a five-minute lease, upload a file, and use Python to convert its contents to uppercase. The last commands delete the sandbox and wait for cleanup. Use a fresh idempotency key for each new operation and reuse the original key when retrying it.
 
 ```sh
 base=http://127.0.0.1:8090/v1
@@ -97,7 +127,6 @@ kb_request -N "$box/executions/$run/events"
 kb_request "$box/executions/$run"
 kb_request -X DELETE "$box"
 kb_wait Terminated
-kill "$controller"
 ```
 
 The `data` field in the stdout event is Base64-encoded. It decodes to `HELLO KITEBOX` followed by a newline. A successful run returns `state` set to `exited` and `exit_code` set to 0.
