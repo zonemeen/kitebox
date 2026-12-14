@@ -1,0 +1,20 @@
+{
+  "name": "@kitebox/sdk",
+  "version": "0.1.0",
+  "description": "KiteBox client for Node.js",
+  "license": "Apache-2.0",
+  "repository": "github:zonemeen/kitebox",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc index.ts --strict --target es2022 --lib es2022 --module node16 --declaration --outDir dist",
+    "prepack": "pnpm run build && cp ../../LICENSE dist/LICENSE"
+  },
+  "packageManager": "pnpm@11.9.0",
+  "devDependencies": {
+    "@types/node": "22.19.11",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,16 +1,31 @@
-.PHONY: build runner cluster test test-docker test-cluster
+.PHONY: build runner cluster release test test-docker test-cluster
 
 GOFLAGS_BUILD = -trimpath -ldflags="-s -w"
 RUNNER_ARCH ?= $(shell go env GOARCH)
+BIN ?= bin
 
 build: runner
-	CGO_ENABLED=0 go build $(GOFLAGS_BUILD) -o bin/kiteboxd ./cmd/kiteboxd
+	CGO_ENABLED=0 go build $(GOFLAGS_BUILD) -o $(BIN)/kiteboxd ./cmd/kiteboxd
 
 runner:
-	GOOS=linux GOARCH=$(RUNNER_ARCH) CGO_ENABLED=0 go build $(GOFLAGS_BUILD) -o bin/kitebox-runner ./cmd/kitebox-runner
+	GOOS=linux GOARCH=$(RUNNER_ARCH) CGO_ENABLED=0 go build $(GOFLAGS_BUILD) -o $(BIN)/kitebox-runner ./cmd/kitebox-runner
 
 cluster: runner
-	GOOS=linux GOARCH=$(RUNNER_ARCH) CGO_ENABLED=0 go build $(GOFLAGS_BUILD) -tags kubernetes -o bin/kiteboxd-linux ./cmd/kiteboxd
+	GOOS=linux GOARCH=$(RUNNER_ARCH) CGO_ENABLED=0 go build $(GOFLAGS_BUILD) -tags kubernetes -o $(BIN)/kiteboxd-linux ./cmd/kiteboxd
+
+release:
+	mkdir -p dist
+	set -e; for os in darwin linux; do for arch in arm64 amd64; do \
+		name=kitebox-$$os-$$arch; \
+		$(MAKE) build GOOS=$$os GOARCH=$$arch RUNNER_ARCH=$$arch BIN=bin/$$name/bin; \
+		cp kitebox.json LICENSE bin/$$name/; \
+		COPYFILE_DISABLE=1 tar --numeric-owner -czf dist/$$name.tar.gz -C bin \
+			$$name/bin/kiteboxd $$name/bin/kitebox-runner $$name/kitebox.json $$name/LICENSE; \
+	done; done
+	uv build --wheel --out-dir dist sdk/python
+	pnpm --dir sdk/typescript install --frozen-lockfile
+	pnpm --dir sdk/typescript pack --pack-destination ../../dist
+	cd dist && shasum -a 256 *.tar.gz *.whl *.tgz > SHA256SUMS
 
 test:
 	go vet -tags kubernetes ./...

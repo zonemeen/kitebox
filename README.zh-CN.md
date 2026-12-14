@@ -15,10 +15,11 @@ KiteBox 是面向 AI Agent 的轻量级沙箱框架，为每个任务提供有�
 
 ## 本地启动
 
-在 Linux 或 macOS 上启动本地 Docker Engine，使用 Linux 容器。准备好 curl、jq 和 OpenSSL，在项目根目录运行以下命令。编译需要 Go 1.26+ 和 Make。已有适配本机的 `bin/kiteboxd` 和 Linux 版 `bin/kitebox-runner` 时，可跳过 `make build`。
+启动本机 Docker Engine（Linux 容器），准备 curl、jq 和 OpenSSL。到 [GitHub Releases](https://github.com/zonemeen/kitebox/releases/latest) 下载 `kitebox-系统-架构.tar.gz`，解压后进入同名目录。macOS 选 `darwin`，Linux 选 `linux`，Apple 芯片或 64 位 ARM 选 `arm64`，Intel 或 AMD 选 `amd64`。
+
+压缩包包含控制服务、Linux Runner 和默认配置，无需安装 Go。从源码构建时，在仓库根目录先运行 `make build`（需要 Go 1.26+ 和 Make）。
 
 ```sh
-make build
 image=$(jq -r '.tenants[0].profiles.python.image' kitebox.json)
 docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 export KITEBOX_TOKEN="$(openssl rand -hex 32)"
@@ -26,6 +27,46 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 controller=$!
 curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8090/readyz
 ```
+
+### Python 和 TypeScript SDK
+
+在启动服务的终端中选择一种 SDK。两者都读取 `KITEBOX_TOKEN`，默认连接 `http://127.0.0.1:8090`。连接远端时设置 `KITEBOX_URL`，例如 `https://sandbox.example.com`，省略 `/v1`。令牌只保留在应用服务端。
+
+**Python 3.10+**
+
+```sh
+python3 -m pip install https://github.com/zonemeen/kitebox/releases/download/v0.1.0/kitebox-0.1.0-py3-none-any.whl
+```
+
+```python
+from kitebox import Sandbox
+
+with Sandbox.create() as box:
+    result = box.run_code("print(6 * 7)")
+    print(result.stdout)  # 42
+```
+
+**TypeScript · Node.js 20+**
+
+```sh
+pnpm add https://github.com/zonemeen/kitebox/releases/download/v0.1.0/kitebox-sdk-0.1.0.tgz
+```
+
+```ts
+import { Sandbox } from '@kitebox/sdk'
+
+const box = await Sandbox.create()
+try {
+  const result = await box.runCode('print(6 * 7)')
+  console.log(result.stdout) // 42
+} finally {
+  await box.close()
+}
+```
+
+`create` 默认使用 `python` 规格，租期 300 秒，等待沙箱就绪后返回。用 `run(argv)` 执行其他命令，默认超时 30 秒。结果包含 `state`、`stdout`、`stderr` 和退出码（Python 为 `exit_code`，TypeScript 为 `exitCode`）。用 `write_file` / `read_file` 或 `writeFile` / `readFile` 传输字节。示例结束时会回收沙箱，停止本地控制服务可执行 `kill "$controller"`。
+
+### curl 示例
 
 默认监听 `127.0.0.1:8090`。在同一终端创建一个租期为 5 分钟的沙箱，上传文件，用 Python 将内容转为大写，然后销毁沙箱并停止控制服务。每轮使用新的幂等键，重试同一次请求时沿用原键。
 
@@ -157,6 +198,8 @@ kill "$controller"
 | 命令 | 覆盖范围 |
 |---|---|
 | `make build` | 本机控制服务与 Linux Runner。交叉编译时可设 `RUNNER_ARCH=amd64` 或 `arm64` |
+| `make release` | 在 `dist/` 生成四个单机压缩包、两个 SDK 安装包和 SHA-256 校验清单。另需 uv、Node.js 22.13+ 和 pnpm 11 |
+| `./tests/sdk.sh` | 在已安装两个 SDK 的环境中，使用运行中的控制服务验证命令、文件、超时和回收 |
 | `make cluster` | 含 Kubernetes 适配器的 Linux 控制服务与 Runner |
 | `make test` | 静态检查、Go 竞态检测、SQLite、执行器、认证、集群资源与证书测试 |
 | `make test-docker` | 需要本地已存在示例镜像。真实容器执行、文件往返、重启接管、取消、工作区、应用恢复和离线到期回收 |

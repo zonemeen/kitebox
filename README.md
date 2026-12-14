@@ -17,10 +17,11 @@ The `kiteboxd` controller manages authentication, leases, quotas, and cleanup. E
 
 ## Local quickstart
 
-On Linux or macOS, start a local Docker Engine configured for Linux containers. Install curl, jq, and OpenSSL, then run the commands below from the repository root. Building from source requires Go 1.26+ and Make. Skip `make build` if you already have `bin/kiteboxd` for your host and `bin/kitebox-runner` for Linux.
+Start a local Docker Engine with Linux containers and have curl, jq, and OpenSSL available. Download `kitebox-OS-ARCH.tar.gz` from [GitHub Releases](https://github.com/zonemeen/kitebox/releases/latest), extract it, and enter the extracted directory. Choose `darwin` for macOS or `linux` for Linux, and `arm64` for Apple silicon or 64-bit ARM, or `amd64` for Intel or AMD.
+
+Each archive includes the controller, Linux Runner, and default configuration. No Go installation is needed. To build from source, run `make build` in the repository root first (Go 1.26+ and Make).
 
 ```sh
-make build
 image=$(jq -r '.tenants[0].profiles.python.image' kitebox.json)
 docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 export KITEBOX_TOKEN="$(openssl rand -hex 32)"
@@ -28,6 +29,46 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 controller=$!
 curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8090/readyz
 ```
+
+### Python and TypeScript SDKs
+
+Choose either SDK in the same terminal. Both read `KITEBOX_TOKEN` and connect to `http://127.0.0.1:8090` by default. To use a remote controller, set `KITEBOX_URL` to its origin, such as `https://sandbox.example.com`, without `/v1`. Keep the token on the application server.
+
+**Python 3.10+**
+
+```sh
+python3 -m pip install https://github.com/zonemeen/kitebox/releases/download/v0.1.0/kitebox-0.1.0-py3-none-any.whl
+```
+
+```python
+from kitebox import Sandbox
+
+with Sandbox.create() as box:
+    result = box.run_code("print(6 * 7)")
+    print(result.stdout)  # 42
+```
+
+**TypeScript · Node.js 20+**
+
+```sh
+pnpm add https://github.com/zonemeen/kitebox/releases/download/v0.1.0/kitebox-sdk-0.1.0.tgz
+```
+
+```ts
+import { Sandbox } from '@kitebox/sdk'
+
+const box = await Sandbox.create()
+try {
+  const result = await box.runCode('print(6 * 7)')
+  console.log(result.stdout) // 42
+} finally {
+  await box.close()
+}
+```
+
+`create` waits for a ready sandbox with the `python` profile and a 300-second lease by default. Use `run(argv)` for other commands. The default execution timeout is 30 seconds. Results include `state`, `stdout`, `stderr`, and `exit_code` (Python) or `exitCode` (TypeScript). Transfer bytes with `write_file` / `read_file` or `writeFile` / `readFile`. Both examples clean up the sandbox. Run `kill "$controller"` to stop the local controller when finished.
+
+### curl example
 
 The controller listens on `127.0.0.1:8090` by default. In the same terminal, create a sandbox with a five-minute lease, upload a file, and use Python to convert its contents to uppercase. The last commands delete the sandbox and stop the controller. Use a fresh idempotency key for each new operation and reuse the original key when retrying it.
 
@@ -161,6 +202,8 @@ The database stores sandbox records, execution states, idempotency digests, and 
 | Command | What it does |
 |---|---|
 | `make build` | Builds the controller for the host and the Runner for Linux. Set `RUNNER_ARCH=amd64` or `RUNNER_ARCH=arm64` to cross-compile the Runner. |
+| `make release` | Builds four single-host archives, both SDK packages, and SHA-256 checksums in `dist/`. Also requires uv, Node.js 22.13+, and pnpm 11. |
+| `./tests/sdk.sh` | Tests commands, files, timeouts, and cleanup with both SDKs installed and a running controller. |
 | `make cluster` | Builds the Linux controller with the Kubernetes adapter and the Linux Runner. |
 | `make test` | Runs static checks and Go tests with race detection, covering SQLite, the Runner, authentication, Kubernetes resources, and certificates. |
 | `make test-docker` | Uses the locally cached example image to test command execution, file transfers, controller restarts, cancellation, retained workspaces, application recovery and offline expiry in real containers. |

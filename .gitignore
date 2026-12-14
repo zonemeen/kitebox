@@ -4,3 +4,9 @@
 *.db-shm
 *.db-wal
 .env
+/dist/
+/sdk/python/__pycache__/
+/sdk/python/build/
+/sdk/python/*.egg-info/
+/sdk/typescript/dist/
+/sdk/typescript/node_modules/
