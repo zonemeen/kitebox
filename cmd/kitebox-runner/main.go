@@ -25,6 +25,18 @@ import (
 
 const socket = "/tmp/kitebox.sock"
 
+func verifyHosted() error {
+	release, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil || !strings.HasSuffix(strings.TrimSpace(string(release)), "-gvisor") {
+		return errors.New("hosted sandbox requires a gVisor kernel")
+	}
+	links, err := net.Interfaces()
+	if err != nil || len(links) != 1 || links[0].Flags&net.FlagLoopback == 0 {
+		return errors.New("hosted sandbox requires loopback-only networking")
+	}
+	return nil
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		log.Fatal(err)
@@ -42,6 +54,8 @@ func run(args []string) error {
 	}
 	if len(args) == 1 {
 		switch args[0] {
+		case "verify-hosted":
+			return verifyHosted()
 		case "connect":
 			conn, err := net.Dial("unix", socket)
 			if err != nil {
@@ -54,6 +68,12 @@ func run(args []string) error {
 		case "init-volume":
 			return os.Chown("/work", 65532, 65532)
 		}
+	}
+	if len(args) >= 2 && args[0] == "hosted" {
+		if err := verifyHosted(); err != nil {
+			return err
+		}
+		args[0] = "local"
 	}
 	if len(args) < 2 || (args[0] != "local" && args[0] != "tls") {
 		return errors.New("expected local|tls and sandbox id")

@@ -1,4 +1,4 @@
-.PHONY: build runner cluster release test test-docker test-cluster
+.PHONY: build runner cluster release test test-docker test-hosted test-cluster
 
 GOFLAGS_BUILD = -trimpath -ldflags="-s -w"
 RUNNER_ARCH ?= $(shell go env GOARCH)
@@ -33,6 +33,9 @@ test:
 
 test-docker: runner
 	KITEBOX_TEST_DOCKER=1 go test -count=1 -run '^TestDocker$$' .
+
+test-hosted: build
+	PYTHONPATH=sdk/python python3 tests/hosted.py
 
 test-cluster: runner
 	./tests/desktop.sh

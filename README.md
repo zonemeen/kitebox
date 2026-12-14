@@ -4,7 +4,7 @@
 
 KiteBox is a lightweight sandbox framework for AI agents. Each sandbox provides a Linux environment with a time-limited lease. Your application can start and cancel processes, resume reading output after a disconnect, transfer files, and keep a workspace for later tasks. You choose the model and tools and control the workflow.
 
-[Local quickstart](#local-quickstart) · [OpenAPI specification](docs/openapi.yaml) · [Architecture and trade-offs](docs/architecture.md) · [Kubernetes deployment](docs/kubernetes.md)
+[Local quickstart](#local-quickstart) · [Hosted mode](#hosted-mode) · [OpenAPI specification](docs/openapi.yaml) · [Architecture and trade-offs](docs/architecture.md) · [Kubernetes deployment](docs/kubernetes.md)
 
 The architecture and deployment guides are in Chinese.
 
@@ -154,8 +154,24 @@ Copy [kitebox.json](kitebox.json) and pass its path with `-config`. Each tenant 
 | `identity` | Alternative to `token_env`. Matches the single URI SAN in a client certificate verified against `client_ca`. |
 | `listen`, `cert`, `key` | Listen address and paths to the PEM certificate and key. Non-loopback listeners require server TLS. |
 | `runner`, `docker_context` | Absolute path to the local Runner or a path relative to the startup directory. The Docker daemon must be able to mount it read-only. The current Docker context is the default. |
-| `KITEBOX_DB` | Defaults to `.kitebox/state.db` on local disk for one controller. Cluster replicas share a PostgreSQL connection URL. |
+| `KITEBOX_DB` | Single-host controllers use `.kitebox/state.db` by default, or `.kitebox/hosted.db` in hosted mode. Use one controller per local database. Cluster replicas share a PostgreSQL connection URL. |
 | `workspace_limit` | Maximum retained workspaces per tenant. Defaults to 0. When enabled, pass a `workspace` name at creation. Names are scoped to each tenant, and only one sandbox can mount a workspace at a time. |
+
+### Hosted mode
+
+Use the [hosted configuration](deploy/hosted.json) on a dedicated Linux Docker host. [Install gVisor](https://gvisor.dev/docs/user_guide/install/), register `runsc` in Docker, and enable CPU, memory and PID limits on cgroup v2. Build from the current source tree. The v0.1.0 binaries predate hosted mode. The test requires Python 3.10+.
+
+```sh
+docker pull "$(jq -r '.tenants[0].profiles.python.image' deploy/hosted.json)"
+make test-hosted
+export KITEBOX_TOKEN="$(openssl rand -hex 32)"
+./bin/kiteboxd -config deploy/hosted.json
+```
+
+- With `hosted: true`, a disposable container probes each image before the controller listens. During preflight and real startup, the Runner requires a kernel release ending in `-gvisor` and only a loopback interface. The controller checks Docker runtime, network and resource settings when connecting. Missing runsc prevents startup. This mode rejects Kubernetes configurations.
+- Only `network: "none"` is allowed. Port forwarding, extra mounts, custom seccomp profiles and persistent workspaces are disabled. Keep the hosted database separate from development data.
+- Give each tenant a distinct identity, an instance `limit` and a `quota`. Active reservations use the original profile’s `cpu_millis`, `memory_mib` and `storage_mib` (work directory, `/tmp` and additional memory mounts). The sample reserves 1 CPU, 256 MiB of memory and 96 MiB of storage per sandbox, enough for two concurrent sandboxes. Excess requests return HTTP 429. Reservations are released at `Terminated`. Other deployments can opt into the same quotas.
+- The sample listens on loopback. Before public use, rerun the test on the target host and verify runtime provenance, total node capacity, TLS, authentication and ingress rate limiting. The kernel marker helps catch configuration mistakes. It cannot establish trust in the host.
 
 ### Optional profile settings
 
@@ -236,6 +252,7 @@ The database stores sandbox records, execution states, idempotency digests, and 
 | `make cluster` | Builds the Linux controller with the Kubernetes adapter and the Linux Runner. |
 | `make test` | Runs static checks and Go tests with race detection, covering SQLite, the Runner, authentication, Kubernetes resources, and certificates. |
 | `make test-docker` | Uses the locally cached example image to test command execution, file transfers, controller restarts, cancellation, retained workspaces, application recovery and offline expiry in real containers. |
+| `make test-hosted` | Checks loopback-only networking, resource limits, tenant isolation, quota rejection and release using real runsc. |
 | `make test-cluster` | Uses Docker Desktop’s `docker-desktop` cluster. Creates a temporary namespace and PostgreSQL instance, verifies two controller replicas, service recovery and mutual TLS, then cleans up. |
 
 The core logic lives in [kitebox.go](kitebox.go), [store.go](store.go), [execution.go](execution.go), and [http.go](http.go). Runtime adapters and the Runner live under `internal/`. The executable entry points are in `cmd/`. The repository includes the [Runner protocol definition](internal/wire/runner.proto) and generated Go files.

@@ -168,6 +168,44 @@ func (m *Manager) runInsert() string {
 	ON CONFLICT(box,idem) DO UPDATE SET idem=excluded.idem RETURNING id,digest,state,code`
 }
 
+// The caller holds the tenant admission lock. Charge the original snapshots
+// until destruction is confirmed, even if the operator has changed profiles.
+func checkQuota(ctx context.Context, tx *sql.Tx, t Tenant, p Profile) error {
+	var n int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM boxes WHERE tenant=$1 AND state<>'Terminated'", t.Name).Scan(&n); err != nil {
+		return err
+	}
+	if n >= t.Limit {
+		return ErrQuota
+	}
+	if t.Quota == nil {
+		return nil
+	}
+	remaining := *t.Quota
+	if !remaining.reserve(p) {
+		return ErrQuota
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT spec FROM boxes WHERE tenant=$1 AND state<>'Terminated'", t.Name)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		var active Profile
+		if err := rows.Scan(&raw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &active); err != nil {
+			return err
+		}
+		if !remaining.reserve(active) {
+			return ErrQuota
+		}
+	}
+	return rows.Err()
+}
+
 func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateRequest) (Sandbox, error) {
 	var zero Sandbox
 	profile, ok := t.Profiles[in.Profile]
@@ -194,16 +232,13 @@ func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateReq
 	if !errors.Is(err, ErrMissing) {
 		return zero, err
 	}
-	var n int
-	if err = tx.QueryRow("SELECT COUNT(*) FROM boxes WHERE tenant=$1 AND state<>'Terminated'", t.Name).Scan(&n); err != nil {
+	if err = checkQuota(ctx, tx, t, profile); err != nil {
 		return zero, err
-	}
-	if n >= t.Limit {
-		return zero, ErrQuota
 	}
 	now := time.Now().Unix()
 	s := Sandbox{ID: newID(), Profile: in.Profile, Ports: slices.Clone(profile.Ports), Workspace: in.Workspace, State: Provisioning, Created: now, Expires: now + int64(in.TTL), Version: 1}
 	if in.Workspace != "" {
+		var n int
 		if err = tx.QueryRow("SELECT COUNT(*) FROM workspaces WHERE tenant=$1 AND name<>$2", t.Name, in.Workspace).Scan(&n); err != nil {
 			return zero, err
 		}

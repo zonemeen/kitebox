@@ -20,6 +20,7 @@ import (
 type Runtime struct {
 	Runner  string
 	Context string
+	Hosted  bool
 }
 
 const executable = "/kitebox-runner"
@@ -63,6 +64,9 @@ func (d Runtime) inspect(ctx context.Context, i kitebox.Instance) (string, error
 }
 
 func (d Runtime) Ensure(ctx context.Context, i kitebox.Instance) (string, error) {
+	if d.Hosted && (i.Volume != "" || !HostedProfile(i.Profile)) {
+		return "", kitebox.ErrIsolation
+	}
 	uid, err := d.ensureContainer(ctx, i)
 	// Docker can auto-create a missing named volume when mounting it. Verify
 	// its label once the running container pins the mount, including on retry.
@@ -75,23 +79,31 @@ func (d Runtime) Ensure(ctx context.Context, i kitebox.Instance) (string, error)
 	return uid, err
 }
 
+func (d Runtime) baseArgs(ctx context.Context, p kitebox.Profile) ([]string, error) {
+	// Dockerfile VOLUME would silently add unbounded writable mounts.
+	n, err := d.do(ctx, "image", "inspect", "--format", "{{len .Config.Volumes}}", p.Image)
+	if err != nil {
+		return nil, err
+	}
+	if n != "0" {
+		return nil, fmt.Errorf("image declares unmanaged volumes")
+	}
+	base := []string{"run", "--rm", "--pull=never", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--mount", "type=bind,src=" + d.Runner + ",dst=" + executable + ",readonly", "--entrypoint", executable}
+	if p.RuntimeClass != "" {
+		base = append(base, "--runtime", p.RuntimeClass)
+	}
+	return base, nil
+}
+
 func (d Runtime) ensureContainer(ctx context.Context, i kitebox.Instance) (string, error) {
 	uid, err := d.inspect(ctx, i)
 	if !errors.Is(err, kitebox.ErrGone) || i.UID != "" {
 		return uid, err
 	}
 	p := i.Profile.WithDefaults()
-	// Dockerfile VOLUME would silently add unbounded writable mounts.
-	n, err := d.do(ctx, "image", "inspect", "--format", "{{len .Config.Volumes}}", p.Image)
+	base, err := d.baseArgs(ctx, p)
 	if err != nil {
 		return "", err
-	}
-	if n != "0" {
-		return "", fmt.Errorf("image declares unmanaged volumes")
-	}
-	base := []string{"run", "--rm", "--pull=never", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--mount", "type=bind,src=" + d.Runner + ",dst=" + executable + ",readonly", "--entrypoint", executable}
-	if p.RuntimeClass != "" {
-		base = append(base, "--runtime", p.RuntimeClass)
 	}
 	args := append([]string{}, base...)
 	args = append(args, "--network="+p.Network, "--workdir="+p.WorkDir, fmt.Sprintf("--user=%d:%d", p.UID, p.GID))
@@ -132,11 +144,16 @@ func (d Runtime) ensureContainer(ctx context.Context, i kitebox.Instance) (strin
 	} else {
 		args = append(args, "--tmpfs", memoryMount(p.WorkDir, p.DiskMiB, p))
 	}
+	mode := "local"
+	if d.Hosted {
+		mode = "hosted"
+		args = append(args, "--label=kitebox.hosted=runsc", fmt.Sprintf("--memory-swap=%dm", p.MemoryMiB))
+	}
 	args = append(args, "--detach", "--init", "--name=kitebox-"+i.ID, "--label=kitebox.id="+i.ID,
 		"--pids-limit=128", fmt.Sprintf("--tmpfs=/tmp:rw,nosuid,nodev,size=%dm,mode=1777", p.TmpMiB),
 		fmt.Sprintf("--cpus=%.3f", float64(p.CPUMillis)/1000), fmt.Sprintf("--memory=%dm", p.MemoryMiB),
 		"--log-driver=none", p.Image)
-	args = append(args, i.RunnerArgs("local")...)
+	args = append(args, i.RunnerArgs(mode)...)
 	return d.do(ctx, args...)
 }
 
@@ -182,7 +199,12 @@ func (d Runtime) Release(ctx context.Context, vol string) error {
 	return err
 }
 
-func (d Runtime) Connect(_ context.Context, i kitebox.Instance) (*grpc.ClientConn, error) {
+func (d Runtime) Connect(ctx context.Context, i kitebox.Instance) (*grpc.ClientConn, error) {
+	if d.Hosted {
+		if err := d.checkHosted(ctx, i); err != nil {
+			return nil, err
+		}
+	}
 	// One private full-duplex Docker exec stream per sandbox, shared by all RPCs.
 	dial := func(ctx context.Context, _ string) (net.Conn, error) {
 		front, back := net.Pipe()

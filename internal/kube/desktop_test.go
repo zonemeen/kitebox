@@ -110,6 +110,12 @@ func TestDesktop(t *testing.T) {
 		if _, err = b.Create(ctx, tenant, k+"other", request); !errors.Is(err, kitebox.ErrQuota) {
 			t.Fatalf("quota %v", err)
 		}
+		budget := tenant
+		budget.Limit = 2
+		budget.Quota = &kitebox.Quota{CPUMillis: 200, MemoryMiB: 128, StorageMiB: 96}
+		if _, err = b.Create(ctx, budget, k+"budget", kitebox.CreateRequest{Profile: "demo", TTL: 60}); !errors.Is(err, kitebox.ErrQuota) {
+			t.Fatalf("resource quota across replicas: %v", err)
+		}
 		wait := func(state string) {
 			t.Helper()
 			for range 100 {

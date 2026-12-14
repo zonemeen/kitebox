@@ -4,7 +4,7 @@
 
 KiteBox 是面向 AI Agent 的轻量级沙箱框架，为每个任务提供有租期的 Linux 执行环境。你的应用可以启动和取消进程、断线后续读输出、传输文件，也可以保留工作区供后续任务使用。模型、工具选择和业务编排由应用管理。
 
-[本地启动](#本地启动) · [API 契约](docs/openapi.yaml) · [架构设计与取舍](docs/architecture.md) · [集群部署](docs/kubernetes.md)
+[本地启动](#本地启动) · [托管模式](#托管模式) · [API 契约](docs/openapi.yaml) · [架构设计与取舍](docs/architecture.md) · [集群部署](docs/kubernetes.md)
 
 | 部署方式 | 依赖 | 适用场景 |
 |---|---|---|
@@ -150,8 +150,24 @@ kb_wait Terminated
 | `identity` | 替代 `token_env`，绑定经 `client_ca` 验证的客户端证书中唯一的 URI SAN |
 | `listen`、`cert`、`key` | 监听地址与 PEM 文件路径。非回环地址必须配置服务端 TLS |
 | `runner`、`docker_context` | 单机 Runner 绝对路径或相对启动目录的路径，默认使用当前 Docker context。守护进程需要能只读挂载这个文件 |
-| `KITEBOX_DB` | 默认为 `.kitebox/state.db`，一个服务实例独占本地磁盘。集群使用共享 PostgreSQL URL |
+| `KITEBOX_DB` | 单机默认使用 `.kitebox/state.db`，托管模式默认使用 `.kitebox/hosted.db`。每个本地库由一个控制服务独占。集群使用共享 PostgreSQL URL |
 | `workspace_limit` | 每租户最多保留多少工作区，默认 0。开启后创建时传入 `workspace` 名称，按租户隔离，同名工作区同一时间只挂载一次 |
+
+### 托管模式
+
+[托管配置](deploy/hosted.json)适用于专用 Linux Docker 主机。先[安装 gVisor](https://gvisor.dev/docs/user_guide/install/) 并在 Docker 中注册 `runsc`，确认 cgroup v2 支持 CPU、内存和 PID 限制。需要从当前源码构建，v0.1.0 发布包不包含此模式。验收测试需要 Python 3.10+。
+
+```sh
+docker pull "$(jq -r '.tenants[0].profiles.python.image' deploy/hosted.json)"
+make test-hosted
+export KITEBOX_TOKEN="$(openssl rand -hex 32)"
+./bin/kiteboxd -config deploy/hosted.json
+```
+
+- `hosted: true` 会在监听前用每个镜像启动临时容器。Runner 在预检和实际启动时都要求内核版本以 `-gvisor` 结尾，且只有回环接口。连接时还会核对 Docker 的运行时、网络和资源配置。缺少 runsc 时拒绝启动。此模式不接受 Kubernetes 配置。
+- 只允许 `network: "none"`，禁用端口代理、额外挂载、自定义 seccomp 和持久工作区。使用独立状态库，避免与开发环境共用数据。
+- 每个租户需配置独立身份、并发数 `limit` 和资源总额 `quota`。按创建时的规格累计 `cpu_millis`、`memory_mib` 和 `storage_mib`（工作目录、`/tmp` 和额外内存盘）。示例每个沙箱预留 1 核、256 MiB 内存和 96 MiB 存储，总预算允许两个同时运行。超额返回 HTTP 429，回收到 `Terminated` 后归还。其他部署可选用同样的配额。
+- 示例仅监听本机。上线前在实际节点复跑验收，核实运行时来源、节点总容量和入口的 TLS、鉴权与限流。内核标识检查可以发现配置错误，无法证明宿主可信。
 
 ### 可选的环境规格
 
@@ -232,6 +248,7 @@ kb_wait Terminated
 | `make cluster` | 含 Kubernetes 适配器的 Linux 控制服务与 Runner |
 | `make test` | 静态检查、Go 竞态检测、SQLite、执行器、认证、集群资源与证书测试 |
 | `make test-docker` | 需要本地已存在示例镜像。真实容器执行、文件往返、重启接管、取消、工作区、应用恢复和离线到期回收 |
+| `make test-hosted` | 用真实 runsc 验证回环网络、资源限制、跨租户隔离、配额拒绝和释放 |
 | `make test-cluster` | 仅使用 Docker Desktop 的 `docker-desktop` 集群，创建临时命名空间和 PostgreSQL，验证双副本、服务恢复与双向 TLS，退出后清理 |
 
 核心逻辑在 [kitebox.go](kitebox.go)、[store.go](store.go)、[execution.go](execution.go) 和 [http.go](http.go)。运行时适配器与沙箱内执行器在 `internal/`，进程入口在 `cmd/`。内部协议源文件为 [runner.proto](internal/wire/runner.proto)，生成的 Go 文件随源码提供。

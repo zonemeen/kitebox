@@ -399,3 +399,86 @@ func TestHTTPAdmission(t *testing.T) {
 		}
 	}
 }
+
+func TestResourceQuota(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		quota Quota
+	}{
+		{"cpu", Quota{750, 1024, 1024}},
+		{"memory", Quota{2000, 192, 1024}},
+		{"storage", Quota{2000, 1024, 304}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := testManager(t)
+			m.rt = &deletion{}
+			ctx := t.Context()
+			tenant := testTenant()
+			tenant.Limit = 5
+			tenant.Quota = &test.quota
+			p := tenant.Profiles["dev"]
+			p.Mounts = []Mount{{Path: "/scratch", SizeMiB: 16}}
+			tenant.Profiles["dev"] = p
+			if err := tenant.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			in := CreateRequest{Profile: "dev", TTL: 60}
+			first, err := m.Create(ctx, tenant, "one", in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replay, err := m.Create(ctx, tenant, "one", in)
+			if err != nil || replay.ID != first.ID {
+				t.Fatal("replay was charged twice", err)
+			}
+			// The new profile fits twice, but not alongside the original reservation.
+			p.CPUMillis, p.MemoryMiB, p.DiskMiB = 300, 96, 96
+			tenant.Profiles["dev"] = p
+			full := func() {
+				t.Helper()
+				if _, err := m.Create(ctx, tenant, "two", in); !errors.Is(err, ErrQuota) {
+					t.Fatal("accepted excess reservation", err)
+				}
+			}
+			full()
+			other := tenant
+			other.Name = "other"
+			if _, err = m.Create(ctx, other, "two", in); err != nil {
+				t.Fatal("charged another tenant", err)
+			}
+			if err = m.Delete(ctx, tenant.Name, first.ID); err != nil {
+				t.Fatal(err)
+			}
+			full()
+			if err = m.step(ctx, first.ID); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"two", "three"} {
+				if _, err = m.Create(ctx, tenant, key, in); err != nil {
+					t.Fatal("quota not released", err)
+				}
+			}
+		})
+	}
+}
+
+func TestConcurrentResourceQuota(t *testing.T) {
+	m := testManager(t)
+	tenant := testTenant()
+	tenant.Limit = 20
+	tenant.Quota = &Quota{1000, 256, 320}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			_, err := m.Create(t.Context(), tenant, newID(), CreateRequest{Profile: "dev", TTL: 60})
+			if err != nil && !errors.Is(err, ErrQuota) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	boxes, err := m.List(t.Context(), tenant.Name, 20, 0)
+	if err != nil || len(boxes) != 2 {
+		t.Fatalf("expected two reservations, got %d: %v", len(boxes), err)
+	}
+}

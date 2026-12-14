@@ -26,6 +26,7 @@ import (
 )
 
 type config struct {
+	Hosted        bool   `json:"hosted"`
 	Listen        string `json:"listen"`
 	Runner        string `json:"runner"`
 	DockerContext string `json:"docker_context"`
@@ -49,11 +50,24 @@ func (c config) auth() (kitebox.Authenticate, error) {
 	if len(c.Tenants) == 0 {
 		return nil, errors.New("no tenants")
 	}
+	if c.Hosted && c.Namespace != "" {
+		return nil, errors.New("hosted mode requires Docker with gVisor")
+	}
 	for _, entry := range c.Tenants {
 		if entry.Validate() != nil || seen[entry.Name] {
 			return nil, errors.New("invalid or duplicate tenant or profile")
 		}
 		seen[entry.Name] = true
+		if c.Hosted {
+			if entry.Quota == nil || entry.WorkspaceLimit != 0 {
+				return nil, fmt.Errorf("hosted tenant %s requires a resource quota and no persistent workspaces", entry.Name)
+			}
+			for name, p := range entry.Profiles {
+				if !docker.HostedProfile(p) {
+					return nil, fmt.Errorf("hosted profile %s/%s requires runsc, network none, no ports, extra mounts or custom seccomp", entry.Name, name)
+				}
+			}
+		}
 		if c.Namespace != "" && entry.WorkspaceLimit > 0 && c.StorageClass == "" {
 			return nil, errors.New("cluster workspaces require storage_class")
 		}
@@ -161,13 +175,30 @@ func run() error {
 		if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() || st.Mode()&0111 == 0 {
 			return fmt.Errorf("runner is missing or not executable: %s", path)
 		}
-		rt = docker.Runtime{Runner: path, Context: c.DockerContext}
+		local := docker.Runtime{Runner: path, Context: c.DockerContext, Hosted: c.Hosted}
+		if c.Hosted {
+			verified := make(map[string]bool)
+			for _, tenant := range c.Tenants {
+				for name, p := range tenant.Profiles {
+					if !verified[p.Image] {
+						if err := local.VerifyHosted(context.Background(), p); err != nil {
+							return fmt.Errorf("gVisor check failed for %s/%s: %w", tenant.Name, name, err)
+						}
+						verified[p.Image] = true
+					}
+				}
+			}
+		}
+		rt = local
 	}
 	if dsn == "" {
 		if err = os.MkdirAll(".kitebox", 0700); err != nil {
 			return err
 		}
 		dsn = ".kitebox/state.db"
+		if c.Hosted {
+			dsn = ".kitebox/hosted.db"
+		}
 	}
 	db, err := kitebox.Open(dsn)
 	if err != nil {

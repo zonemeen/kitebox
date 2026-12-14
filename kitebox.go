@@ -30,6 +30,7 @@ var (
 	ErrWorkspaceChanged = errors.New("workspace was replaced")
 	ErrPending          = errors.New("instance not ready")
 	ErrUnavailable      = errors.New("runtime unavailable")
+	ErrIsolation        = errors.New("sandbox isolation requirements not met")
 )
 
 const (
@@ -45,7 +46,29 @@ type Tenant struct {
 	Name           string             `json:"name"`
 	Limit          int                `json:"limit"`
 	WorkspaceLimit int                `json:"workspace_limit,omitempty"`
+	Quota          *Quota             `json:"quota,omitempty"`
 	Profiles       map[string]Profile `json:"profiles"`
+}
+
+// Quota covers the sum of active reservations, independent of observed usage.
+type Quota struct {
+	CPUMillis  int64 `json:"cpu_millis"`
+	MemoryMiB  int64 `json:"memory_mib"`
+	StorageMiB int64 `json:"storage_mib"`
+}
+
+func (q *Quota) reserve(p Profile) bool {
+	p = p.WithDefaults()
+	if q.CPUMillis <= 0 || q.MemoryMiB <= 0 || q.StorageMiB <= 0 {
+		return false
+	}
+	q.CPUMillis -= int64(p.CPUMillis)
+	q.MemoryMiB -= int64(p.MemoryMiB)
+	q.StorageMiB -= int64(p.DiskMiB + p.TmpMiB)
+	for _, mount := range p.Mounts {
+		q.StorageMiB -= int64(mount.SizeMiB)
+	}
+	return q.CPUMillis >= 0 && q.MemoryMiB >= 0 && q.StorageMiB >= 0
 }
 
 type CreateRequest struct {
@@ -117,6 +140,12 @@ func (t Tenant) Validate() error {
 	for key, p := range t.Profiles {
 		if !name.MatchString(key) || !p.valid() {
 			return ErrInvalid
+		}
+		if t.Quota != nil {
+			remaining := *t.Quota
+			if !remaining.reserve(p) {
+				return ErrInvalid
+			}
 		}
 	}
 	return nil
@@ -277,6 +306,8 @@ func (m *Manager) step(ctx context.Context, id string) error {
 			state, reason = Terminating, "instance_lost"
 		case errors.Is(err, ErrWorkspaceMissing):
 			state, reason = Terminating, "workspace_missing"
+		case errors.Is(err, ErrIsolation):
+			state, reason, delay = Terminating, "isolation_failed", 0
 		case state == Provisioning && now-b.Created >= 120:
 			state, reason = Terminating, "startup_timeout"
 		case state == Provisioning && errors.Is(err, ErrPending):

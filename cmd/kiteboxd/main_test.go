@@ -60,3 +60,53 @@ func TestAuthentication(t *testing.T) {
 		t.Fatal("verified identity not recognized")
 	}
 }
+
+func TestHostedConfig(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/hosted.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KITEBOX_TOKEN", strings.Repeat("t", 64))
+	var valid config
+	if err := json.Unmarshal(raw, &valid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = valid.auth(); err != nil || !valid.Hosted {
+		t.Fatal("invalid hosted sample", err)
+	}
+	for _, fragment := range []string{
+		`{"namespace":"unverified"}`,
+		`{"tenants":[{"workspace_limit":1}]}`,
+		`{"tenants":[{"quota":null}]}`,
+		`{"tenants":[{"quota":{"cpu_millis":-9223372036854775808}}]}`,
+		`{"tenants":[{"quota":{"memory_mib":0}}]}`,
+		`{"tenants":[{"quota":{"storage_mib":95}}]}`,
+	} {
+		var c config
+		if err := json.Unmarshal(raw, &c); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(fragment), &c); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = c.auth(); err == nil {
+			t.Error("accepted", fragment)
+		}
+	}
+	tenant := valid.Tenants[0]
+	base := tenant.Profiles["python"]
+	for _, fragment := range []string{
+		`{"runtime_class":""}`, `{"runtime_class":"runc"}`, `{"network":"web"}`,
+		`{"ports":[4500]}`, `{"seccomp_profile":"deploy/bwrap.json"}`,
+		`{"mounts":[{"path":"/tools","volume":"tools"}]}`,
+	} {
+		p := base
+		if err := json.Unmarshal([]byte(fragment), &p); err != nil {
+			t.Fatal(err)
+		}
+		tenant.Profiles["python"] = p
+		if _, err = valid.auth(); err == nil {
+			t.Error("accepted", fragment)
+		}
+	}
+}
