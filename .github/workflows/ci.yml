@@ -25,13 +25,19 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: make test test-postgres cluster
       - run: docker pull "$(jq -r '.tenants[0].profiles.python.image' kitebox.json)"
-      - run: make test-docker test-sdk test-faults test-egress
+      - run: make test-docker test-sdk test-egress
         env:
           KB_TEST_PUBLIC_EGRESS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}
       - run: make test-compat
-      - run: make bench
+      - run: go test -run '^$' -bench . -benchmem .
+      - run: make eval
         env:
           KB_ROUNDS: 1
           KB_STREAMS: 2
           KB_UPLOAD_MIB: 8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kitebox-evaluation
+          path: dist/eval.json
       - run: make test-release

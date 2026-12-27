@@ -20,6 +20,8 @@ def fixture(mode=''):
     tenant["limit"] = max(4, int(os.getenv("KB_CONCURRENCY", "4")))
     tenant["profiles"]["tiny"] = dict(tenant["profiles"]["python"], execution_limit=2)
     tenant["profiles"]["long"] = dict(tenant["profiles"]["python"], execution_limit=4096)
+    if mode == "eval":
+        config["tenants"].append(dict(tenant, name="other", token_env="KB_OTHER_TOKEN"))
     if mode == "egress":
         network = os.environ["KB_TEST_NETWORK"]
         tenant["profiles"]["packages"] = dict(tenant["profiles"]["python"], network=network,
@@ -37,14 +39,16 @@ def fixture(mode=''):
         env = dict(os.environ, KITEBOX_TOKEN=secrets.token_hex(32), KITEBOX_URL=url,
                    KITEBOX_DB=directory + "/state.db", PYTHONPATH=str(Path("sdk/python").resolve()),
                    KITEBOX_SDK_MODULE="./dist/index.js")
+        if mode == "eval":
+            env["KB_OTHER_TOKEN"] = secrets.token_hex(32)
         yield path, env
 
 
 @contextmanager
-def controller(path, env, binary=None):
+def controller(path, env, binary=None, *, stderr=None):
     binary = binary or Path(os.getenv("KITEBOX_BIN", "bin")).resolve() / "kiteboxd"
     url = env["KITEBOX_URL"]
-    with subprocess.Popen([binary, "-config", path], env=env) as server:
+    with subprocess.Popen([binary, "-config", path], env=env, stderr=stderr) as server:
         env["KITEBOX_TEST_PID"] = str(server.pid)
         try:
             for _ in range(100):

@@ -1,4 +1,4 @@
-.PHONY: build runner cluster release test test-docker test-hosted test-cluster test-isolation test-sdk test-egress test-postgres test-faults test-compat test-release bench
+.PHONY: build runner cluster release test test-docker test-hosted test-cluster test-isolation test-sdk test-egress test-postgres test-faults test-compat test-release bench eval
 
 GOFLAGS_BUILD = -trimpath -ldflags="-s -w"
 # Actions exports RUNNER_ARCH=X64 or ARM64. Go expects amd64 or arm64.
@@ -37,6 +37,7 @@ test-release: release
 test:
 	go vet -tags kubernetes ./...
 	go test -race -tags kubernetes ./...
+	PYTHONPATH=sdk/python python3 -m unittest discover -b -s tests
 
 test-docker: runner
 	KITEBOX_TEST_DOCKER=1 KITEBOX_TEST_RUNNER="$(BIN)/kitebox-runner" go test -count=1 -run '^TestDocker$$' .
@@ -61,6 +62,9 @@ test-compat: build
 bench: build
 	go test -run '^$$' -bench . -benchmem .
 	KITEBOX_BIN="$(BIN)" python3 tests/local.py bench
+
+eval: build
+	KITEBOX_BIN="$(BIN)" PYTHONPATH=sdk/python python3 tests/eval.py
 
 test-hosted: build
 	KITEBOX_BIN="$(BIN)" PYTHONPATH=sdk/python python3 tests/hosted.py

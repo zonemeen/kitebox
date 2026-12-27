@@ -18,6 +18,8 @@ if not (1 <= concurrency <= 64 and rounds >= 1 and 1 <= streams <= 8
         and streams * concurrency <= 128 and streams <= commands <= 4093 and 1 <= upload_mib <= 48):
     raise ValueError("expected 1–64 boxes, positive rounds, 1–8 streams per box (128 total), "
                      "one or more commands per stream (4093 per box max), 1–48 MiB upload")
+workload = {"concurrency": concurrency, "streams_per_box": streams, "commands_per_box": commands,
+            "upload_mib": upload_mib}
 samples = {}
 lock = Lock()
 transfers = BoundedSemaphore(8)
@@ -83,7 +85,8 @@ def worker(ready, start, finished):
         with transfers, ThreadPoolExecutor(1) as upload:
             sleeper = box.start(["sleep", "30"], timeout_seconds=35)
             pending = upload.submit(timed, "upload_ms", lambda: box.write_file("sample", payload))
-            timed("renew_ms", lambda: box.renew(700))
+            renewed = timed("renew_ms", lambda: box.renew(700))
+            assert renewed["state"] == "Ready" and renewed["expires_at"] > time.time() + 600
             since = time.monotonic()
             timed("cancel_ms", sleeper.cancel)
             assert sleeper.wait().state == "canceled"
@@ -106,22 +109,25 @@ def worker(ready, start, finished):
 
 def summary(values):
     ordered = sorted(values)
-    return {"samples": len(ordered), **{f"p{p}": round(ordered[math.ceil(len(ordered)*p/100)-1], 2)
-                                       for p in (50, 95, 99)}}
+    return {"samples": len(ordered), "mean": round(sum(ordered) / len(ordered), 2),
+            **{f"p{p}": round(ordered[math.ceil(len(ordered)*p/100)-1], 2) for p in (50, 95, 99)}}
 
 
-with ThreadPoolExecutor(concurrency) as workers:
-    for _ in range(rounds):
-        ready = Barrier(concurrency, action=lambda: footprint("idle"))
-        start = Barrier(concurrency * streams)
-        finished = Barrier(concurrency, action=lambda: footprint("loaded"))
-        tasks = [workers.submit(worker, ready, start, finished) for _ in range(concurrency)]
-        # Report the original failure, not a secondary barrier cancellation.
-        errors = [task.exception() for task in tasks if task.exception()]
-        if errors:
-            raise next((e for e in errors if not isinstance(e, BrokenBarrierError)), errors[0])
-        footprint("closed")
+def run(count=rounds):
+    samples.clear()
+    with ThreadPoolExecutor(concurrency) as workers:
+        for _ in range(count):
+            ready = Barrier(concurrency, action=lambda: footprint("idle"))
+            start = Barrier(concurrency * streams)
+            finished = Barrier(concurrency, action=lambda: footprint("loaded"))
+            tasks = [workers.submit(worker, ready, start, finished) for _ in range(concurrency)]
+            # Report the original failure, not a secondary barrier cancellation.
+            errors = [task.exception() for task in tasks if task.exception()]
+            if errors:
+                raise next((e for e in errors if not isinstance(e, BrokenBarrierError)), errors[0])
+            footprint("closed")
+    return {k: summary(v) for k, v in samples.items()}
 
-print(json.dumps({"concurrency": concurrency, "rounds": rounds, "streams_per_box": streams,
-                  "commands_per_box": commands, "upload_mib": upload_mib,
-                  "metrics": {k: summary(v) for k, v in samples.items()}}, indent=2))
+
+if __name__ == "__main__":
+    print(json.dumps({**workload, "rounds": rounds, "metrics": run()}, indent=2))

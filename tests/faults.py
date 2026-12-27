@@ -17,7 +17,7 @@ def wait_for_loss(box):
     raise AssertionError(f"Lost container still reserved: {state}")
 
 
-with fixture() as (path, env):
+def exercise(path, env):
     options = dict(base_url=env["KITEBOX_URL"], token=env["KITEBOX_TOKEN"])
     with controller(path, env) as first:
         box = Sandbox.create(**options, ttl_seconds=120)
@@ -51,3 +51,8 @@ with fixture() as (path, env):
             print("Verified lost runtime cleanup, preserved results and unknown unfinished execution")
         finally:
             box.close()
+
+
+if __name__ == "__main__":
+    with fixture() as (path, env):
+        exercise(path, env)

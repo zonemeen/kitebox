@@ -1,6 +1,6 @@
 # Agent 会话与恢复
 
-以下接口使用 v1.0.0 源码中的控制服务、Linux Runner 和 SDK。v0.1.0 发布包只提供基础接口。旧沙箱可以继续使用原有功能，使用新特性时请新建沙箱。安装本地构建包、备份和回退步骤见[升级与验收](operations.md)。
+以下接口使用 v1.0.1 源码中的控制服务、Linux Runner 和 SDK。v0.1.0 发布包只提供基础接口。旧沙箱可以继续使用原有功能，使用新特性时请新建沙箱。安装本地构建包、备份和回退步骤见[升级与验收](operations.md)。
 
 ```sh
 make build
@@ -110,3 +110,19 @@ try {
 - `make test-egress` 用临时内部网络和本地回显服务验证代理允许与拒绝规则。它需要可用的测试网段 192.0.2.0/24 和已固定摘要的 Squid 镜像。`KB_TEST_PUBLIC_EGRESS=1 make test-egress` 另用 HTTPS HEAD 验证 PyPI，推送到 main 时 CI 开启此检查。若 Docker DNS 将目标解析到 198.18.0.0/15 等合成网段，Squid 会拒绝，需在使用真实公网解析的测试节点验收。
 - `make bench` 测试数据库幂等重试和已缓存镜像的并发 Docker 任务。用 `KB_CONCURRENCY=4 KB_ROUNDS=3 KB_COMMANDS=160 make bench` 测试长会话。每箱可设 `KB_STREAMS=1…8` 条并发流，总流数最多 128。`KB_UPLOAD_MIB=1…48` 指定每箱上传和回读的数据量，同时最多 8 组传输。每箱最多 4093 条短命令，另有两次采样和一次取消任务。
 - 报告列出创建受理、就绪、首个 stdout、上传期间的续租、取消受理与退出、文件传输、销毁的样本数和 P50/P95/P99。cgroup v2 内存包含采样命令本身。控制服务和 Docker CLI 的 RSS 分开报告，多个进程的共享页可能重复计入。任务失败时测试返回非零退出码，增大并发前先检查宿主容量。
+
+### Agent 工作流评测
+
+准备 Go 1.26、Python 3.10+、本地 Docker（cgroup v2）和仓库指定的 Python 镜像。评测只使用标准库和源码 SDK，每次创建独立的临时数据库、端口与令牌，无需模型密钥。
+
+```sh
+docker pull "$(jq -r '.tenants[0].profiles.python.image' kitebox.json)"
+make eval
+# 可选，在固定机器上扩大样本。重复同一命令即可与首轮比较。
+KB_REPORT=dist/eval-capacity.json KB_CONCURRENCY=10 KB_STREAMS=3 KB_ROUNDS=5 \
+  KB_COMMANDS=15 KB_UPLOAD_MIB=8 KB_PROBES=100 make eval
+```
+
+- 评测先创建有缺陷的 Python 项目，验证失败，修复后重测并重挂工作区。再检查单箱连续 500 条命令、提交响应丢失和断流恢复、8 MiB 文件完整性与输出截断、两租户同名工作区与幂等键隔离、并发续租和取消、控制服务异常退出、实例丢失及租约到期。功能失败立即返回非零。要求已执行的检查全部通过，副作用不重复，租户间无越权，收尾时临时库无活跃实例或工作区，Docker 无本次容器或卷。
+- 默认报告为 `dist/eval.json`，含逐项结果、耗时、样本数、均值、P50/P95/P99、运行环境和警告。首次通过会保留同目录的 `eval-baseline.json`，后续不会自动更新。可用 `KB_REPORT` 区分不同负载，用 `KB_BASELINE` 指向已通过的历史报告。只在环境和负载匹配时计算 `change_percent`。固定机器复测时保持其他负载一致。共享 CI 运行功能检查和绝对指标，上传报告。
+- 预警目标为首输出 P95 ≤ 100 ms，续租和取消受理 P95 各 ≤ 200 ms，预热并关闭沙箱后控制进程 RSS ≤ 32 MiB，Runner 平均增量 ≤ 16 MiB，到期回收 P99 ≤ 30 s。超过目标或较基线上升超过 20% 时写入 `warnings`，保留功能检查结果。回收从 `expires_at` 量至确认终态且 Docker 容器消失。内存增量使用同镜像休眠容器和就绪沙箱的 cgroup 对照。默认只做 4 次对照和到期检查，小样本 P99 等于最大值。正式比较建议 `KB_PROBES=100` 或更高。

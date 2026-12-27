@@ -1,4 +1,4 @@
-# v1.0.0 升级、回退和验收
+# v1.0.1 升级、回退和验收
 
 这里的版本号指当前源码和本地构建产物。远端可下载的版本以 [GitHub Releases](https://github.com/zonemeen/kitebox/releases) 为准。`make release` 只生成本地文件。
 
@@ -11,7 +11,7 @@
 
 ```sh
 make release
-dist="$PWD/dist/v1.0.0"
+dist="$PWD/dist/v1.0.1"
 (cd "$dist" && shasum -a 256 -c SHA256SUMS)
 KITEBOX_RELEASE_DIR="$dist" ./install.sh
 export KITEBOX_TOKEN="$(cat "$HOME/.kitebox/token")"
@@ -20,7 +20,7 @@ curl -fsS http://127.0.0.1:8090/readyz
 curl -fsS -H "Authorization: Bearer $KITEBOX_TOKEN" http://127.0.0.1:8090/v1/workspaces
 ```
 
-3. 在应用环境中安装需要的客户端，例如 `uv pip install "$dist/kitebox-1.0.0-py3-none-any.whl"` 或 `pnpm add "$dist/kitebox-sdk-1.0.0.tgz"`。用测试租户创建、执行、读写、取消并确认回收，核对旧任务状态和工作区，再开放写入。首次启动会自动迁移数据库。历史和工作区的自动清理默认均关闭。
+3. 在应用环境中安装需要的客户端，例如 `uv pip install "$dist/kitebox-1.0.1-py3-none-any.whl"` 或 `pnpm add "$dist/kitebox-sdk-1.0.1.tgz"`。用测试租户创建、执行、读写、取消并确认回收，核对旧任务状态和工作区，再开放写入。首次启动会自动迁移数据库。历史和工作区的自动清理默认均关闭。
 4. 后续直接运行 `./install.sh` 会使用已安装的程序。指定本地目录或已发布标签 `KITEBOX_VERSION=vX.Y.Z` 才会主动替换。只从可信来源取得压缩包和摘要。SHA-256 可检测文件损坏，不能独立证明发布者身份。
 
 **回退窗口**在重新开放写入前。停掉新控制服务，保留当前目录作为故障现场，在干净目录中从同一个备份恢复 `bin/`、`kitebox.json`、`state.db`，保留原令牌和运行路径。不要混用新库的 `-wal`、`-shm` 文件。检查 `sqlite3 state.db 'PRAGMA integrity_check'` 返回 `ok`，再启动旧版。已经接受新写入、续租或删除后，先核对真实容器和工作区，避免旧库丢失新任务或重新授予写入权。此时优先前向修复。

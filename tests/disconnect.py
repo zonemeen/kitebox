@@ -19,22 +19,22 @@ class Disconnect(BaseHTTPRequestHandler):
         req = Request(os.environ["KITEBOX_URL"] + self.path, body, headers, method=self.command)
         with urlopen(req, timeout=15) as res:
             if self.path.endswith("/executions"):
-                keys.append(headers["Idempotency-Key"])
+                self.server.keys.append(headers["Idempotency-Key"])
                 # First task recovers automatically. Second task loses both replies.
-                if len(keys) in (1, 3, 4):
+                if len(self.server.keys) in (1, 3, 4):
                     res.read()
                     return
             self.send_response(res.status)
             self.send_header("Content-Type", res.headers.get("Content-Type", "application/json"))
             self.end_headers()
             if self.path.endswith("/sandboxes") and self.command == "POST":
-                creates.append(headers["Idempotency-Key"])
-                if len(creates) == 1:
+                self.server.creates.append(headers["Idempotency-Key"])
+                if len(self.server.creates) == 1:
                     self.wfile.write(res.read()[:5])
                     return
             if self.path.endswith("/events"):
-                cursors.append(headers["Last-Event-ID"])
-                if len(cursors) == 1:
+                self.server.cursors.append(headers["Last-Event-ID"])
+                if len(self.server.cursors) == 1:
                     for line in res:
                         self.wfile.write(line)
                         if line.startswith(b"data:"):
@@ -82,18 +82,24 @@ try {
 """], check=True, env=dict(os.environ, KITEBOX_URL=url))
 
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Disconnect) as proxy:
-    url = f"http://127.0.0.1:{proxy.server_port}"
-    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
-    thread.start()
-    try:
-        for client in (python_client, typescript_client):
-            creates, keys, cursors = [], [], []
-            client(url)
-            assert len(creates) == 2 and creates[0] == creates[1], creates
-            assert len(keys) == 5 and keys[0] == keys[1] != keys[2] == keys[3] == keys[4], keys
-            assert cursors == ["0", "1", "0"], cursors
-            print(f"Verified {client.__name__} truncated create, lost starts, key recovery and SSE resume")
-    finally:
-        proxy.shutdown()
-        thread.join()
+def exercise(*clients):
+    with ThreadingHTTPServer(("127.0.0.1", 0), Disconnect) as proxy:
+        url = f"http://127.0.0.1:{proxy.server_port}"
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for client in clients:
+                creates, keys, cursors = [], [], []
+                proxy.creates, proxy.keys, proxy.cursors = creates, keys, cursors
+                client(url)
+                assert len(creates) == 2 and creates[0] == creates[1], creates
+                assert len(keys) == 5 and keys[0] == keys[1] != keys[2] == keys[3] == keys[4], keys
+                assert cursors == ["0", "1", "0"], cursors
+                print(f"Verified {client.__name__} truncated create, lost starts, key recovery and SSE resume")
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    exercise(python_client, typescript_client)
