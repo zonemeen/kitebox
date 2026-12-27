@@ -11,7 +11,7 @@ KiteBox 是面向 AI Agent 的轻量级沙箱框架，为每个任务提供有�
 | 默认单机 | 本地 Docker CLI、Docker Engine、内置 SQLite WAL | 可信自动化与开发 |
 | 可选集群 | Kubernetes、PostgreSQL、具备策略执行能力的网络插件 | 需要跨节点调度或多副本控制服务的环境 |
 
-控制服务 `kiteboxd` 负责认证、租约、配额与回收。每个环境运行独立的 `kitebox-runner`。Docker 路径通过复用的私有执行通道连接，沙箱默认关闭外部网络。集群路径使用双向 TLS 直连 Pod。两种方式共用 HTTP 接口和执行协议。
+控制服务 `kiteboxd` 负责认证、租约、配额与回收。每个环境运行独立的 `kitebox-runner`。Docker 默认禁网。控制服务用 CLI 管理容器，在本机 Unix 套接字上复用 Docker Engine 的 exec 通道，省去每个沙箱常驻的 CLI 进程。远程上下文、指定 `DOCKER_API_VERSION` 或不支持直连时仍使用 CLI。集群路径使用双向 TLS 直连 Pod。两种方式共用 HTTP 接口和执行协议。
 
 ## 本地启动
 
@@ -22,7 +22,9 @@ curl -fsSL https://raw.githubusercontent.com/zonemeen/kitebox/main/install.sh | 
 export KITEBOX_TOKEN="$(cat "$HOME/.kitebox/token")"
 ```
 
-脚本自动选择并校验 v0.1.0 发布包，安装到 `~/.kitebox`，准备 Python 镜像并等待 `http://127.0.0.1:8090` 就绪。用脚本输出的 `kill` 命令停止服务。再次运行会复用配置和令牌。默认 Docker 配置适用于可信代码。
+新安装会选择 GitHub Releases 最新正式版并校验 SHA-256，安装到 `~/.kitebox`，准备 Python 镜像并等待 `http://127.0.0.1:8090` 就绪。用脚本输出的 `kill` 命令停止服务。再次运行默认复用程序、配置和令牌。默认 Docker 配置适用于可信代码。
+
+**使用本仓库的 v1.0.0 功能**时，请参考[本地构建、升级和回退](docs/operations.md)。下方两个固定版本的 SDK 下载链接适合已发布的 v0.1.0 基础接口。
 
 <details>
 <summary>手动安装或从源码构建</summary>
@@ -84,7 +86,7 @@ try {
 
 ### 多轮 Agent 会话（当前源码）
 
-以下能力需要从当前源码构建服务和 SDK，安装脚本使用的 v0.1.0 仍提供基础接口。完整用法见 [Agent 会话与恢复](docs/agent-sessions.md)。
+以下能力需要同版本的控制服务、Runner 和 SDK。完整用法见 [Agent 会话与恢复](docs/agent-sessions.md)。
 
 ```python
 from kitebox import Sandbox
@@ -97,6 +99,8 @@ with Sandbox.create() as box:
 ```
 
 保存沙箱和执行 ID 后，用 `Sandbox.connect(box_id).execution(run_id)` 恢复任务，`events(after=seq)` 从最后处理的序号继续。创建和执行可以显式传入幂等键。两套 SDK 支持续租、取消、暂停恢复、PTY、文件快照、克隆和一次性预热池。快照只包含普通文件。暂停作用于命令进程组，租约和超时继续计时，带常驻服务的规格不支持暂停。
+
+创建或启动命令两次都未能确认时，使用 `SubmissionError` 中的原键和相同参数重试。两套 SDK 都提供 `Sandbox.list()` 和 `Sandbox.metrics()`。服务入口由 `box.port_url(port)` 或 `box.portUrl(port)` 生成，访问时另加认证头。
 
 ### 运行示例
 
@@ -169,6 +173,7 @@ kb_wait Terminated
 | `KITEBOX_DB` | 单机默认使用 `.kitebox/state.db`，托管模式默认使用 `.kitebox/hosted.db`。每个本地库由一个控制服务独占。集群使用共享 PostgreSQL URL |
 | `history_retention_days` | 顶层设置，默认 0 永久保留。1–36500 天后清理终止实例、执行、幂等及审计记录。清理后旧幂等键会视为新操作 |
 | `workspace_limit` | 每租户最多保留多少工作区，默认 0。开启后创建时传入 `workspace` 名称，按租户隔离，同名工作区同一时间只挂载一次 |
+| `workspace_retention_days` | 顶层配置。0 默认永久保留。设为 1–36500 后，确认卸载时开始计时，重新挂载清零。过期后自动删除空闲卷，与历史记录清理相互独立 |
 
 ### 托管模式
 
@@ -246,11 +251,13 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 
 工作区默认使用临时存储。保留工作区时，Docker 使用具名卷，Kubernetes 使用 PVC。创建或查询沙箱返回的 `workspace_id` 在重挂后保持不变，同名重建会分配新 ID。已使用的卷缺失时，沙箱会以 `workspace_missing` 结束，工作区记录保留供恢复。Docker 普通具名卷没有目录级容量硬限制，仅在可信场景或有独立存储配额时开启。
 
-销毁沙箱后，可调用 `DELETE /v1/workspaces/{name}` 释放工作区。必须携带 `If-Match: "<workspace_id>"`，包括双引号。控制服务会定期重试已受理的删除。收到 `409 pending` 时用原 ID 重试，204 表示已释放。缺少请求头返回 428，同名工作区已重建返回 412，此时应停止重试。
+即使沙箱历史已清理，也可用 `GET /v1/workspaces`、`Sandbox.list_workspaces()` 或 `Sandbox.listWorkspaces()` 查询卷 ID、状态和可选到期时间。删除前核对原 ID，用 `Sandbox.delete_workspace(name, workspace_id)` 或 `Sandbox.deleteWorkspace(name, workspaceId)` 释放空闲卷。
+
+直接调用 `DELETE /v1/workspaces/{name}` 时必须携带 `If-Match: "<workspace_id>"`，包括双引号。控制服务会定期重试已受理的删除。收到 `409 pending` 时用原 ID 重试，204 表示已释放。缺少请求头返回 428，同名工作区已重建返回 412，此时应停止重试。
 
 ### 升级与运维
 
-从旧版升级时，先备份状态库并停止旧控制服务，再更新控制服务和 Runner。首次启动自动迁移旧库，将已终止沙箱遗留的未决执行标为 `unknown`。旧沙箱可通过查询取得 `workspace_id`。
+先停止写入和旧控制服务，备份状态库及工作区，再更新控制服务和 Runner。首次启动自动迁移旧库，将已终止沙箱遗留的未决执行标为 `unknown`。详见[升级、回退和验收](docs/operations.md)。
 
 **普通容器共享宿主内核。** 默认单机配置用于可信作业。运行相互不信任的代码前，应配置并验收 gVisor 或 Kata 等隔离运行时、网络和节点资源限制。不要把 Docker 套接字、控制面令牌或集群管理凭据传入沙箱。每个沙箱是一个信任域，同一沙箱中的进程可以互相影响。
 
@@ -261,7 +268,11 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 | 命令 | 覆盖范围 |
 |---|---|
 | `make build` | 本机控制服务与 Linux Runner。交叉编译时可设 `RUNNER_ARCH=amd64` 或 `arm64` |
-| `make release` | 在 `dist/` 生成四个单机压缩包、两个 SDK 安装包和 SHA-256 校验清单。另需 uv、Node.js 22.13+ 和 pnpm 11 |
+| `make release` | 在 `dist/v1.0.0/` 生成四个单机压缩包、两个 SDK 安装包和 SHA-256 校验清单。另需 uv、Node.js 22.13+ 和 pnpm 11.9.0 |
+| `make test-release` | 在临时目录安装发行包，验证两套 SDK、校验失败、升级备份与配置保留。需要 sqlite3 |
+| `make test-compat` | 比对 v0.1.0 契约，演练 SQLite 升级、回退、旧 Runner 和旧 SDK |
+| `make test-postgres` | 临时 PostgreSQL 双连接池并发、幂等、回收与备份恢复 |
+| `make test-faults` | 强制停止临时控制服务和测试容器，验证恢复后执行状态、游标与副作用 |
 | `make test-sdk` | 从源码构建并启动临时控制服务，验证两套 SDK 的断线恢复、交互、配额、工作区和文件快照 |
 | `make test-egress` | 在临时隔离网桥上测试代理白名单及配置拒绝 |
 | `make bench` | 运行幂等基准和可调并发的 Docker 混合负载，见[验证方法](docs/agent-sessions.md#自动化验证) |
@@ -271,6 +282,7 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 | `make test-docker` | 需要本地已存在示例镜像。真实容器执行、文件往返、重启接管、取消、工作区、应用恢复和离线到期回收 |
 | `make test-hosted` | 用真实 runsc 验证回环网络、资源限制、跨租户隔离、配额拒绝和释放 |
 | `make test-cluster` | 仅使用 Docker Desktop 的 `docker-desktop` 集群，创建临时命名空间和 PostgreSQL，验证双副本、服务恢复与双向 TLS，退出后清理 |
+| `make test-isolation` | 显式指定 `KITEBOX_TEST_CONTEXT`，在两个临时命名空间中验证 CNI 入站与出站规则 |
 
 核心逻辑在 [kitebox.go](kitebox.go)、[store.go](store.go)、[execution.go](execution.go) 和 [http.go](http.go)。运行时适配器与沙箱内执行器在 `internal/`，进程入口在 `cmd/`。内部协议源文件为 [runner.proto](internal/wire/runner.proto)，生成的 Go 文件随源码提供。
 

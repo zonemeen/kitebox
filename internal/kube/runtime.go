@@ -133,8 +133,9 @@ func (r *Runtime) checkPolicy(ctx context.Context) error {
 		return errors.New("sandbox network policy missing default isolation")
 	}
 	for _, rule := range p.Spec.Ingress {
-		if len(rule.From) == 0 || len(rule.Ports) != 1 || rule.Ports[0].Port == nil || rule.Ports[0].Port.IntVal != 8443 || rule.Ports[0].EndPort != nil {
-			return errors.New("only runner ingress on port 8443 is permitted")
+		if len(rule.From) == 0 || len(rule.Ports) != 1 || rule.Ports[0].Port == nil || rule.Ports[0].Port.IntVal != 8443 ||
+			rule.Ports[0].EndPort != nil || ptr.Deref(rule.Ports[0].Protocol, v1.ProtocolTCP) != v1.ProtocolTCP {
+			return errors.New("only runner ingress on TCP port 8443 is permitted")
 		}
 		for _, peer := range rule.From {
 			if peer.NamespaceSelector == nil || peer.NamespaceSelector.MatchLabels["kitebox.io/control"] != "true" ||

@@ -80,12 +80,7 @@ func initSchema(db *sql.DB, pg bool) error {
 	if _, err = tx.Exec(schema); err != nil {
 		return err
 	}
-	rows, err := tx.Query("SELECT * FROM boxes LIMIT 0")
-	if err != nil {
-		return err
-	}
-	columns, err := rows.Columns()
-	rows.Close()
+	columns, err := tableColumns(tx, "SELECT * FROM boxes LIMIT 0")
 	if err != nil {
 		return err
 	}
@@ -124,12 +119,35 @@ func initSchema(db *sql.DB, pg bool) error {
 			return err
 		}
 	}
+	columns, err = tableColumns(tx, "SELECT * FROM workspaces LIMIT 0")
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(columns, "idle_since") {
+		if _, err = tx.Exec(`ALTER TABLE workspaces ADD COLUMN idle_since BIGINT NOT NULL DEFAULT 0;
+		CREATE INDEX IF NOT EXISTS workspace_idle ON workspaces (idle_since) WHERE owner='';`); err != nil {
+			return err
+		}
+		// The previous schema has no reliable time for the last detach.
+		if _, err = tx.Exec("UPDATE workspaces SET idle_since=$1 WHERE owner=''", time.Now().Unix()); err != nil {
+			return err
+		}
+	}
 	// Older controllers only recorded the first attachment after service readiness.
 	if _, err = tx.Exec(`UPDATE workspaces SET initialized=TRUE WHERE NOT initialized
 	AND EXISTS (SELECT 1 FROM boxes WHERE boxes.tenant=workspaces.tenant AND boxes.volume=workspaces.volume AND uid<>'')`); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func tableColumns(tx *sql.Tx, query string) ([]string, error) {
+	rows, err := tx.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return rows.Columns()
 }
 
 type record struct {
@@ -263,7 +281,7 @@ func (m *Manager) Create(ctx context.Context, t Tenant, key string, in CreateReq
 			return zero, ErrQuota
 		}
 		err = tx.QueryRow(`INSERT INTO workspaces(tenant,name,volume,owner,initialized) VALUES($1,$2,$3,$4,FALSE)
-		ON CONFLICT(tenant,name) DO UPDATE SET owner=excluded.owner WHERE workspaces.owner='' RETURNING volume`, t.Name, in.Workspace, newID(), s.ID).Scan(&s.WorkspaceID)
+		ON CONFLICT(tenant,name) DO UPDATE SET owner=excluded.owner,idle_since=0 WHERE workspaces.owner='' RETURNING volume`, t.Name, in.Workspace, newID(), s.ID).Scan(&s.WorkspaceID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return zero, ErrConflict
 		}
@@ -421,7 +439,7 @@ func (m *Manager) finish(b record, state, reason string, delay int64) error {
 			return err
 		}
 		if state == Terminated {
-			if _, err = tx.Exec("UPDATE workspaces SET owner='' WHERE owner=$1", b.ID); err != nil {
+			if _, err = tx.Exec("UPDATE workspaces SET owner='',idle_since=$2 WHERE owner=$1", b.ID, ended); err != nil {
 				return err
 			}
 			if _, err = tx.Exec("UPDATE runs SET state='unknown' WHERE box=$1 AND state IN ('running','dispatching')", b.ID); err != nil {
@@ -436,6 +454,48 @@ func (m *Manager) finish(b record, state, reason string, delay int64) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// Workspaces remain discoverable after the last sandbox's history is purged.
+type Workspace struct {
+	Name      string `json:"name"`
+	ID        string `json:"workspace_id"`
+	State     string `json:"state"`
+	IdleSince int64  `json:"idle_since,omitempty"`
+	Expires   int64  `json:"expires_at,omitempty"`
+}
+
+func (m *Manager) ListWorkspaces(ctx context.Context, tenant string, limit, offset int) ([]Workspace, error) {
+	if limit < 1 || limit > 100 || offset < 0 {
+		return nil, ErrInvalid
+	}
+	rows, err := m.db.QueryContext(ctx, `SELECT name,volume,owner,idle_since FROM workspaces
+		WHERE tenant=$1 ORDER BY name LIMIT $2 OFFSET $3`, tenant, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Workspace{}
+	for rows.Next() {
+		var w Workspace
+		var owner string
+		if err := rows.Scan(&w.Name, &w.ID, &owner, &w.IdleSince); err != nil {
+			return nil, err
+		}
+		switch owner {
+		case "":
+			w.State = "idle"
+			if m.WorkspaceRetention > 0 && w.IdleSince > 0 {
+				w.Expires = time.Unix(w.IdleSince, 0).Add(m.WorkspaceRetention).Unix()
+			}
+		case "deleting":
+			w.State = "deleting"
+		default:
+			w.State = "attached"
+		}
+		items = append(items, w)
+	}
+	return items, rows.Err()
 }
 
 func (m *Manager) Release(ctx context.Context, tenant, workspace, vol string) error {

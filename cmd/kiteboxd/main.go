@@ -23,21 +23,23 @@ import (
 	_ "github.com/lib/pq"
 	"github.com/zonemeen/kitebox"
 	"github.com/zonemeen/kitebox/internal/docker"
+	"github.com/zonemeen/kitebox/internal/wire"
 )
 
 type config struct {
-	HistoryRetentionDays int    `json:"history_retention_days"`
-	Hosted               bool   `json:"hosted"`
-	Listen               string `json:"listen"`
-	Runner               string `json:"runner"`
-	DockerContext        string `json:"docker_context"`
-	Namespace            string `json:"namespace"`
-	RunnerClaim          string `json:"runner_claim"`
-	StorageClass         string `json:"storage_class"`
-	Cert                 string `json:"cert"`
-	Key                  string `json:"key"`
-	ClientCA             string `json:"client_ca"`
-	Tenants              []struct {
+	HistoryRetentionDays   int    `json:"history_retention_days"`
+	WorkspaceRetentionDays int    `json:"workspace_retention_days"`
+	Hosted                 bool   `json:"hosted"`
+	Listen                 string `json:"listen"`
+	Runner                 string `json:"runner"`
+	DockerContext          string `json:"docker_context"`
+	Namespace              string `json:"namespace"`
+	RunnerClaim            string `json:"runner_claim"`
+	StorageClass           string `json:"storage_class"`
+	Cert                   string `json:"cert"`
+	Key                    string `json:"key"`
+	ClientCA               string `json:"client_ca"`
+	Tenants                []struct {
 		kitebox.Tenant
 		TokenEnv string `json:"token_env"`
 		Identity string `json:"identity"`
@@ -47,6 +49,9 @@ type config struct {
 func (c config) auth() (kitebox.Authenticate, error) {
 	if c.HistoryRetentionDays < 0 || c.HistoryRetentionDays > 36500 {
 		return nil, errors.New("history_retention_days must be 0–36500")
+	}
+	if c.WorkspaceRetentionDays < 0 || c.WorkspaceRetentionDays > 36500 {
+		return nil, errors.New("workspace_retention_days must be 0–36500")
 	}
 	keys := map[[32]byte]kitebox.Tenant{}
 	identities := map[string]kitebox.Tenant{}
@@ -124,7 +129,12 @@ func main() {
 
 func run() error {
 	file := flag.String("config", "kitebox.json", "configuration file")
+	version := flag.Bool("version", false, "print the KiteBox version and exit")
 	flag.Parse()
+	if *version {
+		fmt.Println(wire.Version)
+		return nil
+	}
 	f, err := os.Open(*file)
 	if err != nil {
 		return err
@@ -186,7 +196,7 @@ func run() error {
 		if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() || st.Mode()&0111 == 0 {
 			return fmt.Errorf("runner is missing or not executable: %s", path)
 		}
-		local := docker.Runtime{Runner: path, Context: c.DockerContext, Hosted: c.Hosted}
+		local := docker.New(path, c.DockerContext, c.Hosted)
 		if c.Hosted {
 			verified := make(map[string]bool)
 			for _, tenant := range c.Tenants {
@@ -220,6 +230,7 @@ func run() error {
 	defer cancel()
 	manager := kitebox.New(db, rt)
 	manager.HistoryRetention = time.Duration(c.HistoryRetentionDays) * 24 * time.Hour
+	manager.WorkspaceRetention = time.Duration(c.WorkspaceRetentionDays) * 24 * time.Hour
 	srv.Handler = manager.Handler(auth)
 	done := make(chan struct{})
 	go func() { defer close(done); manager.Run(ctx) }()

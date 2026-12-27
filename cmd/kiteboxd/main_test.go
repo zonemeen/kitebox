@@ -75,6 +75,9 @@ func TestHostedConfig(t *testing.T) {
 		t.Fatal("invalid hosted sample", err)
 	}
 	for _, fragment := range []string{
+		`{"workspace_retention_days":-1}`,
+		`{"workspace_retention_days":36501}`,
+		`{"history_retention_days":36501}`,
 		`{"namespace":"unverified"}`,
 		`{"tenants":[{"workspace_limit":1}]}`,
 		`{"tenants":[{"quota":null}]}`,

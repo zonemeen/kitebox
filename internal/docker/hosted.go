@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/zonemeen/kitebox"
@@ -52,12 +53,20 @@ func (d Runtime) checkHosted(ctx context.Context, i kitebox.Instance) error {
 		return err
 	}
 	var c struct {
-		Config     struct{ Labels map[string]string }
+		Config struct {
+			Labels map[string]string
+			User   string
+		}
 		HostConfig struct {
-			Runtime, NetworkMode        string
-			NanoCpus, Memory, PidsLimit int64
-			Privileged, ReadonlyRootfs  bool
-			PortBindings                map[string]json.RawMessage
+			Runtime, NetworkMode                    string
+			NanoCpus, Memory, MemorySwap, PidsLimit int64
+			Privileged, ReadonlyRootfs              bool
+			CapAdd, CapDrop, SecurityOpt            []string
+			PortBindings                            map[string]json.RawMessage
+		}
+		Mounts []struct {
+			Destination string
+			RW          bool
 		}
 		NetworkSettings struct{ Networks map[string]json.RawMessage }
 	}
@@ -65,11 +74,16 @@ func (d Runtime) checkHosted(ctx context.Context, i kitebox.Instance) error {
 		return err
 	}
 	h := c.HostConfig
+	p := i.Profile.WithDefaults()
 	nets := c.NetworkSettings.Networks
 	if c.Config.Labels["kitebox.id"] != i.ID || c.Config.Labels["kitebox.hosted"] != "runsc" ||
+		c.Config.User != fmt.Sprintf("%d:%d", p.UID, p.GID) ||
+		len(h.CapAdd) != 0 || !slices.Contains(h.CapDrop, "ALL") ||
+		(!slices.Contains(h.SecurityOpt, "no-new-privileges") && !slices.Contains(h.SecurityOpt, "no-new-privileges:true")) ||
+		len(c.Mounts) != 1 || c.Mounts[0].Destination != executable || c.Mounts[0].RW ||
 		h.Runtime != "runsc" || h.NetworkMode != "none" || len(nets) != 1 || nets["none"] == nil ||
 		len(h.PortBindings) != 0 || h.Privileged || !h.ReadonlyRootfs || h.PidsLimit != 128 ||
-		h.NanoCpus != int64(i.Profile.CPUMillis)*1_000_000 || h.Memory != int64(i.Profile.MemoryMiB)<<20 {
+		h.NanoCpus != int64(p.CPUMillis)*1_000_000 || h.Memory != int64(p.MemoryMiB)<<20 || h.MemorySwap != h.Memory {
 		return kitebox.ErrIsolation
 	}
 	return nil

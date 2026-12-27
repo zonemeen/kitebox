@@ -7,6 +7,19 @@ security:
   - bearer: []
   - workload: []
 paths:
+  /healthz:
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200': {description: 控制服务可响应 HTTP 请求}
+  /readyz:
+    get:
+      operationId: readiness
+      security: []
+      responses:
+        '200': {description: 状态数据库可以连接}
+        '503': {description: 一秒内未能确认数据库连接}
   /metrics:
     get:
       operationId: getMetrics
@@ -301,6 +314,19 @@ paths:
                         directory: {type: boolean, default: false}
                         special: {type: boolean, default: false, description: 符号链接或其他特殊文件}
         default: {$ref: '#/components/responses/Error'}
+  /v1/workspaces:
+    get:
+      operationId: listWorkspaces
+      parameters:
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+        - {in: query, name: offset, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        '200':
+          description: 当前租户的保留工作区，按名称排序。清理沙箱历史不会删除工作区。
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Workspace'}}
+        default: {$ref: '#/components/responses/Error'}
   /v1/workspaces/{name}:
     delete:
       operationId: releaseWorkspace
@@ -361,6 +387,15 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Execution'}
   schemas:
+    Workspace:
+      type: object
+      required: [name, workspace_id, state]
+      properties:
+        name: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$'}
+        workspace_id: {type: string, pattern: '^[0-9a-f]{32}$', description: 删除时用该 ID 构造带双引号的 If-Match}
+        state: {enum: [attached, idle, deleting]}
+        idle_since: {type: integer, format: int64, description: 上次确认解除挂载的时间，旧记录从迁移开始计时}
+        expires_at: {type: integer, format: int64, description: 仅在空闲且启用自动回收时返回。到期后进入下一轮回收，重新挂载会清除计时。}
     ServicePort:
       type: integer
       minimum: 1024

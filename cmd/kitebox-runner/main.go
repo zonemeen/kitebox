@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -54,6 +55,9 @@ func run(args []string) error {
 	}
 	if len(args) == 1 {
 		switch args[0] {
+		case "--version", "-version":
+			fmt.Println(wire.Version)
+			return nil
 		case "verify-hosted":
 			return verifyHosted()
 		case "connect":
@@ -108,7 +112,12 @@ func run(args []string) error {
 	}
 	defer root.Close()
 	network, addr := "unix", socket
+	// Bound queued uploads on the shared Docker exec pipe. A growing gRPC
+	// window can otherwise queue megabytes ahead of renewals and cancellation.
 	var opts []grpc.ServerOption
+	if args[0] == "local" {
+		opts = append(opts, grpc.StaticStreamWindowSize(256<<10), grpc.StaticConnWindowSize(1<<20))
+	}
 	if args[0] == "tls" {
 		cert, err := tls.LoadX509KeyPair("/identity/server.crt", "/identity/server.key")
 		if err != nil {

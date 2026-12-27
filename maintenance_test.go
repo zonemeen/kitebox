@@ -106,3 +106,107 @@ func BenchmarkCreateReplay(b *testing.B) {
 		}
 	}
 }
+
+func TestWorkspaceRetention(t *testing.T) {
+	testWorkspaceRetention(t, testManager(t))
+}
+
+func TestWorkspaceRetrySurvivesPurgeFailure(t *testing.T) {
+	m := testManager(t)
+	rt := &pendingRelease{}
+	m.rt = rt
+	m.HistoryRetention = time.Hour
+	if _, err := m.db.Exec(`INSERT INTO workspaces(tenant,name,volume,owner)
+		VALUES('alpha','docs','old','deleting'); DROP TABLE boxes`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.maintain(t.Context()); err == nil || rt.calls != 1 {
+		t.Fatalf("purge error %v, release calls %d", err, rt.calls)
+	}
+}
+
+func testWorkspaceRetention(t *testing.T, m *Manager) {
+	rt := &pendingRelease{}
+	m.rt = rt
+	ctx, tenant := t.Context(), testTenant()
+	list := func(state string) Workspace {
+		t.Helper()
+		ws, err := m.ListWorkspaces(ctx, tenant.Name, 100, 0)
+		if err != nil || len(ws) != 1 || ws[0].State != state || ws[0].Name != "docs" {
+			t.Fatalf("want %s, got %+v %v", state, ws, err)
+		}
+		return ws[0]
+	}
+	attach := func(key string) Sandbox {
+		t.Helper()
+		box, err := m.Create(ctx, tenant, key, CreateRequest{Profile: "dev", TTL: 300, Workspace: "docs"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ws := list("attached"); ws.ID != box.WorkspaceID || ws.IdleSince != 0 || ws.Expires != 0 {
+			t.Fatal("unexpected workspace on attach", ws)
+		}
+		return box
+	}
+	detach := func(box Sandbox) {
+		t.Helper()
+		if err := m.Delete(ctx, tenant.Name, box.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.step(ctx, box.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick := func(calls int) {
+		t.Helper()
+		if err := m.maintain(ctx); err != nil || rt.calls != calls {
+			t.Fatal("unexpected deletion count", rt.calls, err)
+		}
+	}
+	age := func() {
+		t.Helper()
+		if _, err := m.db.Exec("UPDATE workspaces SET idle_since=1 WHERE name='docs'"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	box := attach("first")
+	if ws, err := m.ListWorkspaces(ctx, "beta", 100, 0); err != nil || len(ws) != 0 {
+		t.Fatal("workspace visible across tenants", ws, err)
+	}
+	detach(box)
+	age()
+	tick(0) // A detached volume is retained indefinitely by default.
+	if ws := list("idle"); ws.Expires != 0 {
+		t.Fatal(ws)
+	}
+	if err := m.purge(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	m.WorkspaceRetention = 24 * time.Hour
+	if ws := list("idle"); ws.ID != box.WorkspaceID || ws.Expires != 86401 {
+		t.Fatal("history purge changed the volume", ws)
+	}
+	box = attach("second")
+	tick(0)
+	detach(box)
+	tick(0) // A new detachment receives its own retention period.
+	age()
+	tick(1)
+	list("deleting")
+	if _, err := m.Create(ctx, tenant, "retry", CreateRequest{Profile: "dev", TTL: 60, Workspace: "docs"}); !errors.Is(err, ErrConflict) {
+		t.Fatal("mounted volume pending deletion", err)
+	}
+	if _, err := m.db.Exec("UPDATE workspaces SET retry_at=0 WHERE name='docs'"); err != nil {
+		t.Fatal(err)
+	}
+	m = New(m.db, rt)
+	tick(2) // A controller restart must complete an already claimed deletion.
+	fresh := attach("new")
+	detach(fresh)
+	if err := m.Release(ctx, tenant.Name, "docs", box.WorkspaceID); !errors.Is(err, ErrWorkspaceChanged) {
+		t.Fatal("stale delete", err)
+	}
+	if ws := list("idle"); ws.ID != fresh.WorkspaceID || rt.calls != 2 {
+		t.Fatal("replacement lost", ws)
+	}
+}

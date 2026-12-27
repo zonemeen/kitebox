@@ -1,4 +1,6 @@
 """Exercise the optional proxy with a real restricted sandbox."""
+import os
+
 from kitebox import Sandbox
 
 with Sandbox.create("packages", ttl_seconds=60) as box:
@@ -41,6 +43,14 @@ assert code == b"200", code
 """)
     assert result.exit_code == 0, (result.state, result.stderr)
     print("Verified an isolated bridge, blocked destinations and HTTPS proxy admission")
+    if os.getenv("KB_TEST_PUBLIC_EGRESS") == "1":
+        result = box.run_code("""
+from urllib.request import Request, urlopen
+with urlopen(Request("https://pypi.org/pypi/pip/json", method="HEAD"), timeout=15) as response:
+    assert response.status == 200 and response.headers.get_content_type() == "application/json"
+""")
+        assert result.exit_code == 0, (result.state, result.stderr)
+        print("Verified HTTPS to pypi.org through the allowlisted proxy")
 try:
     unexpected = Sandbox.create("badproxy", ttl_seconds=10)
 except RuntimeError as exc:

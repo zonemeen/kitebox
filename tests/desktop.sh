@@ -3,7 +3,8 @@
 # a disposable local PostgreSQL instance and the runner built by the caller.
 set -eu
 cd "$(dirname "$0")/.."
-test -x bin/kitebox-runner
+runner="${KITEBOX_BIN:-bin}/kitebox-runner"
+test -x "$runner"
 scratch=$(mktemp -d /tmp/kitebox.XXXXXXXX)
 namespace="kitebox-test-$(openssl rand -hex 6)"
 desktop() { kubectl --context docker-desktop -n "$namespace" "$@"; }
@@ -58,6 +59,6 @@ export KITEBOX_TEST_NS="$namespace" KITEBOX_TEST_SOCKET="$scratch/kube.sock"
 kubectl --context docker-desktop --as="system:serviceaccount:$namespace:controller" proxy --unix-socket="$KITEBOX_TEST_SOCKET" --accept-paths="^/apis?/.+/namespaces/$namespace/.*" &
 proxy=$!
 desktop wait --for=condition=Ready pod/copy-runner --timeout=150s
-desktop exec -i copy-runner -- sh -ec 'cat >/out/kitebox-runner && chmod 0555 /out/kitebox-runner' < bin/kitebox-runner
+desktop exec -i copy-runner -- sh -ec 'cat >/out/kitebox-runner && chmod 0555 /out/kitebox-runner' < "$runner"
 desktop delete pod copy-runner --grace-period=1
 go test -count=1 -tags kubernetes -timeout=6m -v ./internal/kube -run TestDesktop

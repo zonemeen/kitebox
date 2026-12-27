@@ -6,6 +6,7 @@
 .env
 /dist/
 /sdk/python/__pycache__/
+/tests/__pycache__/
 /sdk/python/build/
 /sdk/python/*.egg-info/
 /sdk/typescript/dist/

@@ -14,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zonemeen/kitebox/internal/wire"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func testTenant() Tenant {
@@ -178,6 +181,43 @@ func TestStartRacingTermination(t *testing.T) {
 	var n int
 	if err := m.db.QueryRow("SELECT count(*) FROM runs WHERE box=$1", b.ID).Scan(&n); err != nil || n != 0 {
 		t.Fatal("orphan execution", n, err)
+	}
+}
+
+func TestProbeConfirmsTransientTimeout(t *testing.T) {
+	m := testManager(t)
+	ctx := t.Context()
+	b, err := m.Create(ctx, testTenant(), "probe", CreateRequest{Profile: "dev", TTL: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.Exec("UPDATE boxes SET state='Ready' WHERE id=$1", b.ID); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	conn, err := grpc.NewClient("passthrough:///unused", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(func(_ context.Context, method string, _, out any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+			calls++
+			if calls == 1 {
+				return status.Error(codes.DeadlineExceeded, "delayed check")
+			}
+			if method != wire.Runner_Check_FullMethodName {
+				t.Fatalf("unexpected RPC %s", method)
+			}
+			result := out.(*wire.CheckResult)
+			result.Id, result.ExpiresAt = b.ID, b.Expires
+			return nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	m.conns[b.ID] = conn
+	if err := m.step(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.Get(ctx, "alpha", b.ID); err != nil || got.State != Ready || m.conns[b.ID] != conn || calls != 2 {
+		t.Fatalf("single timeout interrupted live channel: %v, %v, %d checks", got, err, calls)
 	}
 }
 

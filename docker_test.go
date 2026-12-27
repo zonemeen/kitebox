@@ -26,7 +26,7 @@ func TestDocker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt := docker.Runtime{Runner: runner}
+	rt := docker.New(runner, "", false)
 	raw, err := os.ReadFile("kitebox.json")
 	if err != nil {
 		t.Fatal(err)

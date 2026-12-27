@@ -1,5 +1,7 @@
 """Synchronous, standard-library client for the KiteBox HTTP API."""
 
+from __future__ import annotations
+
 import base64
 import json
 import os
@@ -51,6 +53,14 @@ class StreamError(RuntimeError):
         self.execution_id = execution_id
         self.last_event_id = after
         super().__init__(f"Execution {execution_id} interrupted after event {after}")
+
+
+class SubmissionError(RuntimeError):
+    """The server may have accepted the operation. Retry with this key and the same arguments."""
+
+    def __init__(self, key):
+        self.idempotency_key = key
+        super().__init__("Submission unconfirmed, retry with the same idempotency key")
 
 
 class Execution:
@@ -106,8 +116,8 @@ class Execution:
         if max_output_bytes < 0:
             raise ValueError("Negative output limit")
         streams = {"stdout": bytearray(), "stderr": bytearray()}
-        truncated = False
         result = self._initial or self.status()
+        truncated = result["state"] == "unknown"
         if result["state"] not in ("rejected", "unknown"):
             try:
                 for event in self.events():
@@ -124,7 +134,7 @@ class Execution:
             except StreamError as error:
                 try:
                     result = self.status()
-                except (OSError, HTTPException):
+                except (OSError, HTTPException, json.JSONDecodeError):
                     raise error from None
                 if result["state"] in ("running", "dispatching"):
                     raise
@@ -143,6 +153,27 @@ class Sandbox:
         self._base = (base_url or os.getenv("KITEBOX_URL", "http://127.0.0.1:8090")).rstrip("/")
         self._url = self._base + "/v1/sandboxes"
         self._token = token or os.environ["KITEBOX_TOKEN"]
+
+    @classmethod
+    def list(cls, *, limit=50, offset=0, base_url=None, token=None) -> list[dict]:
+        """List this tenant's sandboxes, including retained terminal records."""
+        return cls(base_url, token)._json("GET", "?" + urlencode({"limit": limit, "offset": offset}))
+
+    @classmethod
+    def metrics(cls, *, base_url=None, token=None) -> str:
+        """Return the controller's Prometheus text for this tenant."""
+        with cls(base_url, token)._request("GET", "/metrics", absolute=True) as response:
+            return response.read().decode()
+
+    @classmethod
+    def list_workspaces(cls, *, limit=50, offset=0, base_url=None, token=None) -> list[dict]:
+        query = urlencode({"limit": limit, "offset": offset})
+        return cls(base_url, token)._json("GET", "/v1/workspaces?" + query, absolute=True)
+
+    @classmethod
+    def delete_workspace(cls, name, workspace_id, *, base_url=None, token=None, timeout=30):
+        """Delete the specific detached volume, even if its sandbox history has expired."""
+        cls(base_url, token)._release(name, workspace_id, timeout)
 
     @classmethod
     def create(cls, profile: str = "python", *, ttl_seconds: int = 300,
@@ -175,14 +206,14 @@ class Sandbox:
         box.info()
         return box
 
-    def _request(self, method, path="", data=None, *, headers=None, workspace=False):
+    def _request(self, method, path="", data=None, *, headers=None, absolute=False):
         headers = dict(headers or {})
         if method == "POST":
             headers["Content-Type"] = "application/json"
             data = json.dumps(data, ensure_ascii=False).encode()
         elif method == "PUT":
             headers["Content-Type"] = "application/octet-stream"
-        url = self._base + "/v1/workspaces" if workspace else self._url
+        url = self._base if absolute else self._url
         request = Request(url + path, data, headers, method=method)
         request.add_unredirected_header("Authorization", "Bearer " + self._token)
         return urlopen(request, timeout=125 if path.startswith("/files") else 30)
@@ -193,15 +224,22 @@ class Sandbox:
             return json.loads(raw) if raw else None
 
     def _post_once(self, path, data, key):
-        headers = {"Idempotency-Key": key if key is not None else uuid.uuid4().hex}
+        key = key if key is not None else uuid.uuid4().hex
         for attempt in range(2):
             try:
-                return self._json("POST", path, data, headers=headers)
-            except HTTPError:
-                raise
-            except (OSError, HTTPException):
-                if attempt:
+                result = self._json("POST", path, data, headers={"Idempotency-Key": key})
+                if not isinstance(result, dict) or not result.get("id") or not result.get("state"):
+                    raise HTTPException("Incomplete submission response")
+                return result
+            except HTTPError as exc:
+                if exc.code not in (502, 503, 504):
                     raise
+                exc.close()
+                if attempt:
+                    raise SubmissionError(key) from exc
+            except (OSError, HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if attempt:
+                    raise SubmissionError(key) from exc
 
     def _wait(self, target, seconds):
         deadline = time.monotonic() + seconds
@@ -218,6 +256,12 @@ class Sandbox:
 
     def info(self) -> dict:
         return self._json("GET")
+
+    def port_url(self, port: int) -> str:
+        """Authenticated service URL. Send the controller token in the Authorization header."""
+        if not isinstance(port, int) or not 1024 <= port <= 65535 or port == 8443:
+            raise ValueError("Invalid service port")
+        return f"{self._url}/ports/{port}/"
 
     def budget(self) -> dict:
         return self._json("GET", "/budget")
@@ -286,11 +330,16 @@ class Sandbox:
         info = self.info()
         if not info.get("workspace_id"):
             raise ValueError("No retained workspace")
+        self._release(info["workspace"], info["workspace_id"], timeout)
+
+    def _release(self, name, workspace_id, timeout):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", name):
+            raise ValueError("Invalid workspace name")
         deadline = time.monotonic() + timeout
         while True:
             try:
-                self._json("DELETE", "/" + info["workspace"], workspace=True,
-                           headers={"If-Match": '"' + _id(info["workspace_id"]) + '"'})
+                self._json("DELETE", "/v1/workspaces/" + name, absolute=True,
+                           headers={"If-Match": '"' + _id(workspace_id) + '"'})
                 return
             except HTTPError as exc:
                 if exc.code != 409 or json.load(exc).get("error") != "pending":

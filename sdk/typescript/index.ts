@@ -7,6 +7,17 @@ export interface Connection {
   baseUrl?: string
   token?: string
 }
+export interface PageOptions extends Connection {
+  limit?: number
+  offset?: number
+}
+export interface WorkspaceInfo {
+  name: string
+  workspace_id: string
+  state: 'attached' | 'idle' | 'deleting'
+  idle_since?: number
+  expires_at?: number
+}
 export interface SandboxOptions extends Connection {
   profile?: string
   ttlSeconds?: number
@@ -77,6 +88,11 @@ export class StreamError extends Error {
     super(`Execution ${executionId} interrupted after event ${lastEventId}`)
   }
 }
+export class SubmissionError extends Error {
+  constructor(readonly idempotencyKey: string, cause: unknown) {
+    super('Submission unconfirmed, retry with the same idempotency key', { cause })
+  }
+}
 
 function validID(id: string) {
   if (!/^[0-9a-f]{32}$/.test(id)) throw new Error('Invalid KiteBox ID')
@@ -85,8 +101,9 @@ function validID(id: string) {
 function client({ baseUrl = process.env.KITEBOX_URL ?? 'http://127.0.0.1:8090',
   token = process.env.KITEBOX_TOKEN }: Connection) {
   if (!token) throw new Error('Set KITEBOX_TOKEN or pass token')
-  const url = baseUrl.replace(/\/+$/, '') + '/v1'
-  async function request(method: string, path: string, data?: object, extra = {}, seconds = 30) {
+  const origin = baseUrl.replace(/\/+$/, '')
+  const url = origin + '/v1'
+  async function request(method: string, path: string, data?: object, extra = {}, timeout: number | AbortSignal = 30) {
     const headers: Record<string, string> = { Authorization: 'Bearer ' + token, ...extra }
     let body
     if (method === 'POST') {
@@ -96,8 +113,9 @@ function client({ baseUrl = process.env.KITEBOX_URL ?? 'http://127.0.0.1:8090',
       headers['Content-Type'] = 'application/octet-stream'
       body = data
     }
-    const response = await fetch(url + path, {
-      method, headers, body, redirect: 'error', signal: AbortSignal.timeout(seconds * 1000),
+    const response = await fetch((path === '/metrics' ? origin : url) + path, {
+      method, headers, body, redirect: 'error',
+      signal: typeof timeout === 'number' ? AbortSignal.timeout(timeout * 1000) : timeout,
     })
     if (!response.ok) {
       const text = await response.text()
@@ -111,14 +129,19 @@ function client({ baseUrl = process.env.KITEBOX_URL ?? 'http://127.0.0.1:8090',
     const text = await (await request(method, path, data, headers)).text()
     return (text ? JSON.parse(text) : undefined) as T
   }
-  async function submit<T>(path: string, data: object, key: string = randomUUID()): Promise<T> {
-    const post = () => json<T>('POST', path, data, { 'Idempotency-Key': key })
-    try { return await post() } catch (error) {
-      if (error instanceof HTTPError) throw error
-      return post()
+  async function submit<T extends SandboxInfo | ExecutionInfo>(path: string, data: object, key: string = randomUUID()): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const result = await json<T>('POST', path, data, { 'Idempotency-Key': key })
+        if (!result?.id || !result.state) throw new Error('Incomplete submission response')
+        return result
+      } catch (error) {
+        if (error instanceof HTTPError && ![502, 503, 504].includes(error.status)) throw error
+        if (attempt) throw new SubmissionError(key, error)
+      }
     }
   }
-  return { request, json, submit }
+  return { url, request, json, submit }
 }
 type Client = ReturnType<typeof client>
 
@@ -140,14 +163,18 @@ export class Execution {
       throw new RangeError('Invalid cursor or retry count')
     }
     for (let attempt = 0; attempt <= retries; attempt++) {
+      // Two missed 15-second keepalives indicate a stalled connection.
+      const connection = new AbortController()
+      const idle = setTimeout(() => connection.abort(), 30_000).unref()
       try {
         const response = await this.api.request('GET', this.path + '/events', undefined,
-          { 'Last-Event-ID': String(after) }, 86400)
+          { 'Last-Event-ID': String(after) }, connection.signal)
         if (response.status === 204) return
         if (!response.body) throw new Error('Missing event stream')
         const decoder = new TextDecoder()
         let pending = ''
         for await (const chunk of response.body) {
+          idle.refresh()
           const lines = (pending + decoder.decode(chunk, { stream: true })).split('\n')
           pending = lines.pop()!
           for (const line of lines) {
@@ -160,6 +187,8 @@ export class Execution {
         }
       } catch (error) {
         if (error instanceof HTTPError && ![404, 409, 429, 502, 503, 504].includes(error.status)) throw error
+      } finally {
+        clearTimeout(idle)
       }
       if (attempt < retries) await sleep(100 * (attempt + 1))
     }
@@ -169,7 +198,7 @@ export class Execution {
     if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 0) throw new RangeError('Invalid output limit')
     let result = this.initial ?? await this.status()
     const stdout: Uint8Array[] = [], stderr: Uint8Array[] = []
-    let outputTruncated = false
+    let outputTruncated = result.state === 'unknown'
     if (result.state !== 'rejected' && result.state !== 'unknown') {
       try {
         for await (const event of this.events()) {
@@ -199,6 +228,16 @@ export class Sandbox {
   private readonly path: string
   private constructor(readonly id: string, private readonly api: Client) {
     this.path = '/sandboxes/' + validID(id)
+  }
+  private static page<T>(path: string, { limit = 50, offset = 0, ...options }: PageOptions) {
+    if (!Number.isInteger(limit) || !Number.isInteger(offset)) throw new RangeError('Invalid pagination')
+    return client(options).json<T[]>('GET', `${path}?limit=${limit}&offset=${offset}`)
+  }
+  static list(options: PageOptions = {}) { return this.page<SandboxInfo>('/sandboxes', options) }
+  static async metrics(options: Connection = {}) { return (await client(options).request('GET', '/metrics')).text() }
+  static listWorkspaces(options: PageOptions = {}) { return this.page<WorkspaceInfo>('/workspaces', options) }
+  static deleteWorkspace(name: string, workspaceId: string, options: Connection & { timeout?: number } = {}) {
+    return this.release(client(options), name, workspaceId, options.timeout ?? 30)
   }
   static async connect(id: string, options: Connection = {}) {
     const box = new Sandbox(id, client(options))
@@ -233,6 +272,10 @@ export class Sandbox {
     throw new Error(`Sandbox ${this.id} did not reach ${target}`)
   }
   info() { return this.api.json<SandboxInfo>('GET', this.path) }
+  portUrl(port: number): string {
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 8443) throw new RangeError('Invalid service port')
+    return `${this.api.url}${this.path}/ports/${port}/`
+  }
   budget() {
     return this.api.json<{ execution_limit: number, executions_remaining: number }>('GET', this.path + '/budget')
   }
@@ -290,11 +333,15 @@ export class Sandbox {
   async releaseWorkspace(timeout = 30) {
     const { workspace, workspace_id } = await this.info()
     if (!workspace || !workspace_id) throw new Error('No retained workspace')
+    return Sandbox.release(this.api, workspace, workspace_id, timeout)
+  }
+  private static async release(api: Client, workspace: string, workspaceId: string, timeout: number) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/.test(workspace)) throw new Error('Invalid workspace name')
     const deadline = Date.now() + timeout * 1000
     while (true) {
       try {
-        return await this.api.json<void>('DELETE', '/workspaces/' + encodeURIComponent(workspace),
-          undefined, { 'If-Match': '"' + validID(workspace_id) + '"' })
+        return await api.json<void>('DELETE', '/workspaces/' + encodeURIComponent(workspace),
+          undefined, { 'If-Match': '"' + validID(workspaceId) + '"' })
       } catch (error) {
         if (!(error instanceof HTTPError) || error.status !== 409 || error.code !== 'pending' || Date.now() >= deadline) throw error
         await sleep(500)

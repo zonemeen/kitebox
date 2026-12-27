@@ -18,6 +18,8 @@ import (
 
 	"github.com/zonemeen/kitebox/internal/wire"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -118,14 +120,16 @@ type Runtime interface {
 type Manager struct {
 	// HistoryRetention applies only to terminated boxes. Zero keeps history.
 	HistoryRetention time.Duration
-	db               *sql.DB
-	rt               Runtime
-	wake             chan struct{}
-	work             chan struct{}
-	cleanup          chan struct{}
-	workers          sync.WaitGroup
-	mu               sync.Mutex
-	conns            map[string]*grpc.ClientConn
+	// WorkspaceRetention is measured from detachment. Zero never expires data.
+	WorkspaceRetention time.Duration
+	db                 *sql.DB
+	rt                 Runtime
+	wake               chan struct{}
+	work               chan struct{}
+	cleanup            chan struct{}
+	workers            sync.WaitGroup
+	mu                 sync.Mutex
+	conns              map[string]*grpc.ClientConn
 }
 
 func New(db *sql.DB, rt Runtime) *Manager {
@@ -264,7 +268,15 @@ func (m *Manager) dispatch(ctx context.Context, now int64, terminating bool, slo
 func (m *Manager) probe(ctx context.Context, b *record) (*wire.CheckResult, error) {
 	inspect := b.State == Provisioning || b.State == Unavailable || b.State == Paused && b.Reason == "runner_unavailable"
 	if !inspect || b.Reason == "service_starting" || b.Reason == serviceUnhealthy {
-		return m.check(ctx, b.instance)
+		result, err := m.check(ctx, b.instance)
+		// A busy shared stream can delay a probe. Confirm a timeout before
+		// closing it under active subscriptions or file transfers. Check is
+		// versioned and idempotent, unlike a command or an input write.
+		if status.Code(err) == codes.DeadlineExceeded && ctx.Err() == nil &&
+			(b.State == Ready || b.State == Paused) && b.Expires > time.Now().Unix()+3 {
+			return m.check(ctx, b.instance)
+		}
+		return result, err
 	}
 	i := &b.instance
 	if i.Volume != "" && i.UID == "" {

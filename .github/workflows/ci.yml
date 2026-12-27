@@ -11,6 +11,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -20,9 +22,16 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           package_json_file: sdk/typescript/package.json
-      - run: make test
+      - uses: astral-sh/setup-uv@v7
+      - run: make test test-postgres cluster
       - run: docker pull "$(jq -r '.tenants[0].profiles.python.image' kitebox.json)"
-      - run: make test-docker test-sdk
+      - run: make test-docker test-sdk test-faults test-egress
+        env:
+          KB_TEST_PUBLIC_EGRESS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}
+      - run: make test-compat
       - run: make bench
         env:
           KB_ROUNDS: 1
+          KB_STREAMS: 2
+          KB_UPLOAD_MIB: 8
+      - run: make test-release

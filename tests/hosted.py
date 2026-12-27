@@ -33,8 +33,14 @@ def exercise(url, alice, bob):
         # The sample's resource budget fits two boxes, below its count limit of three.
         expect_http(429, lambda: create(alice))
         with create(bob) as other:
+            first.write_file("private", b"only alice")
+            assert all(item["id"] != first.id for item in Sandbox.list(base_url=url, token=bob))
+            assert not other.list_files()
             path = f"{url}/v1/sandboxes/{first.id}"
             expect_http(404, lambda: urlopen(Request(path, headers={"Authorization": "Bearer " + bob})))
+            expect_http(404, lambda: urlopen(Request(path + "/files?path=private", headers={"Authorization": "Bearer " + bob})))
+            expect_http(404, lambda: urlopen(Request(path, method="DELETE", headers={"Authorization": "Bearer " + bob})))
+            assert first.read_file("private") == b"only alice"
             port = Request(path + "/ports/4500/", headers={"Authorization": "Bearer " + alice})
             expect_http(404, lambda: urlopen(port))
             assert other.run_code("print(42)").stdout == "42\n"
@@ -44,9 +50,12 @@ def exercise(url, alice, bob):
         assert list(info["NetworkSettings"]["Networks"]) == ["none"] and not host["PortBindings"]
         assert host["NanoCpus"] == 1_000_000_000 and host["Memory"] == 256 << 20
         assert host["PidsLimit"] == 128 and host["ReadonlyRootfs"] and not host["Privileged"]
+        assert host["MemorySwap"] == host["Memory"] and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+        assert [(mount["Destination"], mount["RW"]) for mount in info["Mounts"]] == [("/kitebox-runner", False)]
         result = first.run_code("""
 import errno, os, socket
 assert os.uname().release.endswith('-gvisor') and os.getuid() != 0
+assert "KITEBOX_TOKEN" not in os.environ and not os.path.exists("/var/run/docker.sock")
 assert [name for _, name in socket.if_nameindex()] == ['lo']
 for path, mib in [('/work', 64), ('/tmp', 32)]:
     fs = os.statvfs(path)
@@ -73,6 +82,8 @@ def main():
     if not __debug__:
         raise RuntimeError("Run with Python assertions enabled")
     config = json.loads(Path("deploy/hosted.json").read_text())
+    binaries = Path(os.getenv("KITEBOX_BIN", "bin")).resolve()
+    config["runner"] = str(binaries / "kitebox-runner")
     config["tenants"].append(dict(config["tenants"][0], name="other", token_env="OTHER_TOKEN"))
     alice, bob = secrets.token_hex(32), secrets.token_hex(32)
     with socket.socket() as listener:
@@ -83,7 +94,7 @@ def main():
         path = Path(tmp) / "config.json"
         path.write_text(json.dumps(config))
         env = dict(os.environ, KITEBOX_TOKEN=alice, OTHER_TOKEN=bob, KITEBOX_DB=tmp + "/state.db")
-        with subprocess.Popen(["./bin/kiteboxd", "-config", path], env=env) as server:
+        with subprocess.Popen([binaries / "kiteboxd", "-config", path], env=env) as server:
             try:
                 for _ in range(350):
                     if server.poll() is not None:

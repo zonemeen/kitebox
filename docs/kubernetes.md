@@ -36,4 +36,8 @@
 
 `make test-cluster` 使用本机 Docker Desktop、kubectl、OpenSSL、Go 和 hostpath 存储类。测试进程通过临时 ServiceAccount 权限访问真实 Kubernetes API，使用两个独立连接池连接临时 PostgreSQL，通过端口转发建立两个控制实例到 Runner 的双向 TLS 连接。测试不需要企业环境或模型密钥。
 
-这项测试覆盖创建、配额、重复申请、续租冲突、Redis 服务就绪与退出后重启、命令执行、回收和同卷重挂。目标集群的 CNI 强制隔离、RuntimeClass、私有镜像仓库、生产存储故障和容量上限需要在部署环境验证。
+这项测试覆盖创建、配额、重复申请、续租冲突、Redis 服务就绪与退出后重启、命令执行、回收和同卷重挂。端口转发不经过真实 Pod 间网络策略，需另外验证 CNI。
+
+在专用测试集群上运行 `KITEBOX_TEST_CONTEXT=your-test-context make test-isolation`。测试只使用两个随机命名的新命名空间和四个按摘要固定的 Python Pod。它将 [isolation.yaml](../deploy/isolation.yaml) 应用到测试工作负载，验证控制器能访问 TCP 8443，缺少命名空间标签或 Pod 标签的来源无法访问，沙箱也无法主动连接同级 Pod。结束后删除测试命名空间。执行者需要创建和删除命名空间、管理测试 Pod、应用策略和执行探测命令的权限，无需更改控制服务的 Role。
+
+单节点验收结果及升级步骤见[运维指南](operations.md)。目标集群还需要实测跨节点策略、RuntimeClass、私有镜像仓库、存储故障和容量上限。

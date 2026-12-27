@@ -1,4 +1,5 @@
 """Run via make test-sdk against an isolated local controller."""
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -17,6 +18,13 @@ def expect(code, operation):
 
 
 with Sandbox.create(idempotency_key="create", workspace="example") as box:
+    attached, = Sandbox.list_workspaces()
+    assert attached["state"] == "attached" and attached["workspace_id"] == box.info()["workspace_id"]
+    expect(409, lambda: Sandbox.delete_workspace("example", attached["workspace_id"]))
+    assert any(info["id"] == box.id for info in Sandbox.list(limit=100))
+    assert f'sandbox="{box.id}"' in Sandbox.metrics()
+    assert not Sandbox.list(offset=100)
+    assert box.port_url(4500) == f'{os.environ["KITEBOX_URL"]}/v1/sandboxes/{box.id}/ports/4500/'
     assert box.id == Sandbox.create(idempotency_key="create", workspace="example").id
     other = Sandbox.connect(box.id)
     assert other.renew(600)["expires_at"] > time.time() + 500
@@ -25,6 +33,12 @@ with Sandbox.create(idempotency_key="create", workspace="example") as box:
     result = other.run(["sh", "-c", 'cat test; printf "%s" "$X"; cat'], cwd="sub",
                        env={"X": "est"}, stdin="!", idempotency_key="cmd")
     assert result.stdout == "test!" and not result.output_truncated, result
+    assert box.run(["sh", "-c", "mkdir bin && ln -s /bin/echo bin/say"], cwd="sub").exit_code == 0
+    assert box.run(["say", "ok"], cwd="sub", env={"PATH": "bin"}).stdout == "ok\n"
+    assert box.run(["sh", "-c", "true"], env={"PATH": "/missing"}).state == "failed"
+    assert box.run(["sh", "-c", "rm bin/say && rmdir bin"], cwd="sub").exit_code == 0
+    prefix = box.run(["sh", "-c", "printf abcd; printf 1234 >&2"], max_output_bytes=5)
+    assert prefix.output_truncated and len(prefix.stdout + prefix.stderr) == 5 and prefix.exit_code == 0
     expect(409, lambda: other.start(["true"], idempotency_key="cmd"))
     expect(400, lambda: other.start(["true"], cwd="../"))
     box.remove_file("sub/test")
@@ -58,6 +72,14 @@ with Sandbox.create(idempotency_key="create", workspace="example") as box:
     term.write("abc\n")
     result = term.wait()
     assert "36 96" in result.stdout and "got-abc" in result.stdout, result
+    # A detached child holding the terminal must not delay the parent's result.
+    term = box.start(["python", "-c", "import subprocess; input(); "
+                      "subprocess.Popen(['sleep', '6'], start_new_session=True); print('finished')"],
+                     pty=True, timeout_seconds=4)
+    term.resize(30, 90)
+    term.write("go\n")
+    result = term.wait()
+    assert result.exit_code == 0 and "finished" in result.stdout, result
     print("Verified live input, terminal resize and cursor resume")
 
     expiring = box.start(["sh", "-c", "echo ready; sleep 10"], timeout_seconds=2)
@@ -100,7 +122,11 @@ assert other.execution(job.id).wait().exit_code == 0
 assert other.execution(job.id).wait().output_truncated
 with Sandbox.create(workspace="example") as again:
     assert again.read_file("marker") == b"done\n"
+idle, = Sandbox.list_workspaces(limit=1)
+assert idle["state"] == "idle" and idle["idle_since"] > 0 and "expires_at" not in idle
+Sandbox.delete_workspace(idle["name"], idle["workspace_id"])
 again.release_workspace()
+assert not Sandbox.list_workspaces()
 
 with Sandbox.create(profile="tiny") as small:
     assert small.budget() == {"executions_remaining": 2, "execution_limit": 2}

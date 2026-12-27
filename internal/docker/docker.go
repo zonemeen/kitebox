@@ -22,6 +22,7 @@ type Runtime struct {
 	Runner  string
 	Context string
 	Hosted  bool
+	socket  string
 }
 
 const executable = "/kitebox-runner"
@@ -231,6 +232,16 @@ func (d Runtime) Connect(ctx context.Context, i kitebox.Instance) (*grpc.ClientC
 	}
 	// One private full-duplex Docker exec stream per sandbox, shared by all RPCs.
 	dial := func(ctx context.Context, _ string) (net.Conn, error) {
+		if d.socket != "" {
+			if conn, err := execStream(ctx, d.socket, i.UID); err == nil {
+				return conn, nil
+			}
+			// Older engines may not support this API version. No command
+			// has been sent to the Runner yet, so CLI fallback is safe.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
 		front, back := net.Pipe()
 		cmd := d.command(context.Background(), "exec", "-i", i.UID, executable, "connect")
 		stdin, err := cmd.StdinPipe()
@@ -249,5 +260,7 @@ func (d Runtime) Connect(ctx context.Context, i kitebox.Instance) (*grpc.ClientC
 		go func() { _ = cmd.Wait(); back.Close() }()
 		return front, nil
 	}
-	return grpc.NewClient("passthrough:///"+i.ID, grpc.WithContextDialer(dial), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	return grpc.NewClient("passthrough:///"+i.ID, grpc.WithContextDialer(dial),
+		grpc.WithStaticStreamWindowSize(256<<10), grpc.WithStaticConnWindowSize(1<<20),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
 }

@@ -13,7 +13,7 @@ The architecture and deployment guides are in Chinese.
 | Single host (default) | Local Docker CLI and Docker Engine, built-in SQLite in WAL mode | Development and trusted automation |
 | Cluster (optional) | Kubernetes, PostgreSQL, a network plugin that enforces NetworkPolicy | Scheduling across nodes or running multiple controller replicas |
 
-The `kiteboxd` controller manages authentication, leases, quotas, and cleanup. Each sandbox runs its own `kitebox-runner`. On Docker, the controller reuses a private Docker exec connection, and sandboxes have no external network access by default. On Kubernetes, the controller connects directly to the Pod over mutual TLS. Both deployments use the same HTTP API and execution protocol.
+The `kiteboxd` controller manages authentication, leases, quotas, and cleanup. Each sandbox runs its own `kitebox-runner`. Docker sandboxes start offline. The controller uses the CLI for lifecycle operations and reuses a private Docker Engine exec stream over a local Unix socket, saving one resident CLI process per sandbox. Remote contexts, explicit `DOCKER_API_VERSION` settings and unsupported engines use the CLI transport. On Kubernetes, the controller connects directly to the Pod over mutual TLS. Both deployments use the same HTTP API and execution protocol.
 
 ## Local quickstart
 
@@ -24,7 +24,9 @@ curl -fsSL https://raw.githubusercontent.com/zonemeen/kitebox/main/install.sh | 
 export KITEBOX_TOKEN="$(cat "$HOME/.kitebox/token")"
 ```
 
-The script selects and verifies the v0.1.0 archive, installs it in `~/.kitebox`, prepares the Python image, and waits for `http://127.0.0.1:8090` to become ready. Stop the controller with the printed `kill` command. Running the script again reuses your configuration and token. Use the default Docker setup for trusted code.
+A fresh install verifies the latest stable GitHub release against its SHA-256 manifest, installs it in `~/.kitebox`, prepares the Python image, and waits for `http://127.0.0.1:8090` to become ready. Stop the controller with the printed `kill` command. Running the script again reuses your binaries, configuration and token. Use the default Docker setup for trusted code.
+
+For **v1.0.0 from this checkout**, run `make release`, then `KITEBOX_RELEASE_DIR="$PWD/dist/v1.0.0" ./install.sh` and install the matching SDK from that directory. The pinned SDK downloads below cover the published v0.1.0 basics. See the [upgrade and recovery guide in Chinese](docs/operations.md).
 
 <details>
 <summary>Manual installation or source build</summary>
@@ -86,7 +88,7 @@ try {
 
 ### Multi-turn sessions (source build)
 
-Build the controller, Runner and SDKs from the same checkout for the following features. The installer still targets v0.1.0. See the [session guide in Chinese](docs/agent-sessions.md) and the [HTTP contract](docs/openapi.yaml).
+Build the controller, Runner and SDKs from the same checkout for the following features. See the [session guide in Chinese](docs/agent-sessions.md) and the [HTTP contract](docs/openapi.yaml).
 
 ```ts
 import { Sandbox } from './sdk/typescript/dist/index.js'
@@ -103,7 +105,8 @@ try {
 ```
 
 - Supply `idempotency_key` (Python) or `idempotencyKey` (TypeScript) to create and start. Keep the sandbox ID, execution ID and last processed event sequence. Reconnect with `Sandbox.connect(id)`, then call `box.execution(runId).events(after)`. Both clients retry a lost submission once with the same key and resume interrupted streams twice. Use `status()`, `cancel()` and `wait()` on the handle. The default collection limit is 1 MiB across both output streams. A gap or a local limit sets the truncation flag and preserves the terminal result when available.
-- Commands accept a workspace-relative `cwd`, per-command `env`, initial `stdin` and optional `interactive` or `pty` mode. Each input chunk accepts up to 32 KiB, within a 64 KiB JSON request. Call `write` to send input and `resize(rows, cols)` for PTYs. Acknowledgement means queued. Avoid replaying input after connection loss.
+- If neither submission response can be confirmed, recover the original key from `SubmissionError.idempotency_key` or `SubmissionError.idempotencyKey`. Retry with the same arguments. Use `Sandbox.list()` to find sandboxes and `Sandbox.metrics()` to read Prometheus text. `box.port_url(port)` or `box.portUrl(port)` gives a service URL. Supply authorization separately.
+- Commands accept a workspace-relative `cwd`, per-command `env` (including executable lookup via `PATH`), initial `stdin` and optional `interactive` or `pty` mode. Each input chunk accepts up to 32 KiB, within a 64 KiB JSON request. Call `write` to send input and `resize(rows, cols)` for PTYs. Acknowledgement means queued. Avoid replaying input after connection loss.
 - Use `info()`, `budget()`, `renew(seconds)`, `pause()` and `resume()` on the sandbox. Pausing stops managed command groups while leases, timeouts and resource reservations continue. Existing connections and detached processes can remain active. Profiles with managed services cannot pause.
 - Use `workspace` on creation for durable storage. After closing the sandbox, call `release_workspace()` or `releaseWorkspace()` to delete the volume. Directory upload and download use `upload_dir` and `download_dir` or `uploadDir` and `downloadDir`. Download into a new directory. `snapshot()`, `restore(files)` and `clone()` copy ordinary files via SDK memory, up to 64 MiB and 1,000 entries. Quiesce writers first. Empty directories, modes and process state are excluded. Special files and symlinks are rejected.
 - Use `SandboxPool` for an optional reserve of 1–16 fresh, leased boxes of a single profile. Call `fill()` to populate or replenish, `take()` to claim once, and `close()` to discard the unused reserve. The caller closes every claimed box. In TypeScript, await these calls. The default deployment starts no pool.
@@ -181,6 +184,7 @@ Copy [kitebox.json](kitebox.json) and pass its path with `-config`. Each tenant 
 | `KITEBOX_DB` | Single-host controllers use `.kitebox/state.db` by default, or `.kitebox/hosted.db` in hosted mode. Use one controller per local database. Cluster replicas share a PostgreSQL connection URL. |
 | `history_retention_days` | Top-level setting. Zero (default) keeps all history. A value of 1–36500 deletes terminated boxes, executions, idempotency and audit records after that many days. A purged key can start a new operation. |
 | `workspace_limit` | Maximum retained workspaces per tenant. Defaults to 0. When enabled, pass a `workspace` name at creation. Names are scoped to each tenant, and only one sandbox can mount a workspace at a time. |
+| `workspace_retention_days` | Top-level setting. Zero (default) retains idle storage indefinitely. A value of 1–36500 starts a deletion timer at confirmed detachment. Reattaching resets the timer. Back up idle data before enabling or shortening this setting. |
 
 ### Hosted mode
 
@@ -259,11 +263,13 @@ The controller commits a renewal before sending a signed deadline to the Runner.
 
 Workspaces are temporary by default. Retained workspaces use Docker named volumes or Kubernetes persistent volume claims (PVCs). The `workspace_id` returned when you create or query a sandbox stays the same across reattachments. Recreating a workspace with the same name assigns a new ID. If previously used storage is missing, the sandbox terminates with `workspace_missing` and the workspace record remains available for recovery. Standard Docker named volumes lack a hard per-directory quota. Use them for trusted workloads or with separate storage quotas.
 
-After the sandbox terminates, release its workspace with `DELETE /v1/workspaces/{name}`. Send `If-Match: "<workspace_id>"`, including the double quotes. The controller periodically retries authorized deletions. On `409 pending`, retry with the original ID. A 204 response confirms release. A missing header returns 428. A 412 response means the name now identifies a new workspace. Stop retrying in that case.
+Even after sandbox history expires, use `GET /v1/workspaces`, `Sandbox.list_workspaces()` or `Sandbox.listWorkspaces()` to find workspace IDs, states and optional expiration times. To release an idle volume, use `Sandbox.delete_workspace(name, workspace_id)` or `Sandbox.deleteWorkspace(name, workspaceId)`.
+
+For `DELETE /v1/workspaces/{name}`, send `If-Match: "<workspace_id>"`, including the double quotes. The controller periodically retries authorized deletions. On `409 pending`, retry with the original ID. A 204 response confirms release. A missing header returns 428. A 412 response means the name now identifies a new workspace. Stop retrying in that case.
 
 ### Upgrades and operations
 
-Before upgrading, back up the state database and stop the old controllers. Update both the controller and the Runner. On first startup, KiteBox migrates the database and marks unresolved executions in terminated sandboxes as `unknown`. Query an existing sandbox to obtain its `workspace_id`.
+Stop writes and old controllers, then back up the database and retained storage before upgrading both the controller and Runner. On first startup, KiteBox migrates the database and marks unresolved executions in terminated sandboxes as `unknown`. Use an explicit `KITEBOX_VERSION` release tag or `KITEBOX_RELEASE_DIR` to replace installed binaries. The installer backs up an existing SQLite database with `sqlite3`. Keep that backup with the previous binaries and configuration until acceptance is complete.
 
 **Standard containers share the host kernel.** The default single-host setup is intended for trusted workloads. Before running mutually untrusted code, configure and verify an isolation runtime such as gVisor or Kata, network policies, and node resource limits. Keep Docker sockets, controller tokens, and cluster management credentials out of sandboxes. Each sandbox is a single trust domain. Processes inside it can affect each other.
 
@@ -274,16 +280,21 @@ The database stores sandbox records, execution states, idempotency digests, and 
 | Command | What it does |
 |---|---|
 | `make build` | Builds the controller for the host and the Runner for Linux. Set `RUNNER_ARCH=amd64` or `RUNNER_ARCH=arm64` to cross-compile the Runner. |
-| `make release` | Builds four single-host archives, both SDK packages, and SHA-256 checksums in `dist/`. Also requires uv, Node.js 22.13+, and pnpm 11. |
+| `make release` | Builds four single-host archives, both SDK packages, and SHA-256 checksums in `dist/v1.0.0/`. Also requires uv, Node.js 22.13+, and pnpm 11.9.0. |
+| `make test-release` | Installs packaged clients in a temporary home, rejects a damaged archive and checks upgrade backups. Requires sqlite3. |
+| `make test-compat` | Checks the v0.1.0 contract, SQLite upgrade and rollback, a live old Runner and both older SDKs. Requires the v0.1.0 tag. |
+| `make test-postgres` | Checks concurrent admission, renewals, retention and backup restoration in disposable PostgreSQL. |
+| `make test-faults` | Stops a private controller and container abruptly, then checks recovery and execution outcomes. |
 | `make test-sdk` | Builds both clients and tests recovery, interactive processes, file operations and pooling against an isolated local controller. |
 | `make test-egress` | Verifies the allowlist proxy and bridge restrictions using a local test destination. |
-| `make bench` | Measures creation, first output, cancellation, renewal, cleanup and memory. Tune `KB_CONCURRENCY`, `KB_ROUNDS` and `KB_COMMANDS` for concurrent or longer sessions. |
+| `make bench` | Measures creation, first output, cancellation, renewal, transfers, cleanup and memory. Tune `KB_CONCURRENCY`, `KB_ROUNDS`, `KB_COMMANDS`, `KB_STREAMS` per sandbox and `KB_UPLOAD_MIB`. |
 | `./tests/sdk.sh` | Tests commands, files, timeouts, and cleanup with both SDKs installed and a running controller. |
 | `make cluster` | Builds the Linux controller with the Kubernetes adapter and the Linux Runner. |
 | `make test` | Runs static checks and Go tests with race detection, covering SQLite, the Runner, authentication, Kubernetes resources, and certificates. |
 | `make test-docker` | Uses the locally cached example image to test command execution, file transfers, controller restarts, cancellation, retained workspaces, application recovery and offline expiry in real containers. |
 | `make test-hosted` | Checks loopback-only networking, resource limits, tenant isolation, quota rejection and release using real runsc. |
 | `make test-cluster` | Uses Docker Desktop’s `docker-desktop` cluster. Creates a temporary namespace and PostgreSQL instance, verifies two controller replicas, service recovery and mutual TLS, then cleans up. |
+| `make test-isolation` | Checks TCP ingress and egress in two temporary namespaces. Set `KITEBOX_TEST_CONTEXT` to a dedicated test cluster. |
 
 The core logic lives in [kitebox.go](kitebox.go), [store.go](store.go), [execution.go](execution.go), and [http.go](http.go). Runtime adapters and the Runner live under `internal/`. The executable entry points are in `cmd/`. The repository includes the [Runner protocol definition](internal/wire/runner.proto) and generated Go files.
 

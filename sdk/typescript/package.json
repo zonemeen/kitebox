@@ -1,6 +1,6 @@
 {
   "name": "@kitebox/sdk",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "KiteBox client for Node.js",
   "license": "Apache-2.0",
   "repository": "github:zonemeen/kitebox",

@@ -7,18 +7,20 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.request import urlopen
 
 
-def main():
+@contextmanager
+def fixture(mode=''):
     config = json.loads(Path("kitebox.json").read_text())
     tenant = config["tenants"][0]
     tenant["workspace_limit"] = 2
     tenant["limit"] = max(4, int(os.getenv("KB_CONCURRENCY", "4")))
     tenant["profiles"]["tiny"] = dict(tenant["profiles"]["python"], execution_limit=2)
     tenant["profiles"]["long"] = dict(tenant["profiles"]["python"], execution_limit=4096)
-    if sys.argv[1:] == ["egress"]:
+    if mode == "egress":
         network = os.environ["KB_TEST_NETWORK"]
         tenant["profiles"]["packages"] = dict(tenant["profiles"]["python"], network=network,
                                              https_proxy=f"http://{network}-proxy:3128")
@@ -35,30 +37,43 @@ def main():
         env = dict(os.environ, KITEBOX_TOKEN=secrets.token_hex(32), KITEBOX_URL=url,
                    KITEBOX_DB=directory + "/state.db", PYTHONPATH=str(Path("sdk/python").resolve()),
                    KITEBOX_SDK_MODULE="./dist/index.js")
-        with subprocess.Popen([binaries / "kiteboxd", "-config", path], env=env) as server:
-            env["KITEBOX_TEST_PID"] = str(server.pid)
-            try:
-                for _ in range(100):
-                    if server.poll() is not None:
-                        raise RuntimeError("Controller stopped")
-                    try:
-                        with urlopen(url + "/readyz", timeout=2):
-                            break
-                    except OSError:
-                        time.sleep(0.1)
-                else:
-                    raise TimeoutError("Controller never became ready")
-                if sys.argv[1:] == ["egress"]:
-                    subprocess.run([sys.executable, "tests/egress.py"], env=env, check=True, timeout=90)
-                elif sys.argv[1:] == ["bench"]:
-                    subprocess.run([sys.executable, "tests/benchmark.py"], env=env, check=True)
-                else:
-                    for cmd in (["sh", "tests/sdk.sh"], [sys.executable, "tests/sdk_extended.py"], [sys.executable, "tests/disconnect.py"],
-                                ["pnpm", "--dir", "sdk/typescript", "exec", "node", "../../tests/sdk_extended.mjs"]):
-                        subprocess.run(cmd, env=env, check=True, timeout=150)
-            finally:
-                server.terminate()
-                server.wait(timeout=15)
+        yield path, env
+
+
+@contextmanager
+def controller(path, env, binary=None):
+    binary = binary or Path(os.getenv("KITEBOX_BIN", "bin")).resolve() / "kiteboxd"
+    url = env["KITEBOX_URL"]
+    with subprocess.Popen([binary, "-config", path], env=env) as server:
+        env["KITEBOX_TEST_PID"] = str(server.pid)
+        try:
+            for _ in range(100):
+                if server.poll() is not None:
+                    raise RuntimeError("Controller stopped")
+                try:
+                    with urlopen(url + "/readyz", timeout=2):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise TimeoutError("Controller never became ready")
+            yield server
+        finally:
+            server.terminate()
+            server.wait(timeout=15)
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    with fixture(mode) as (path, env), controller(path, env):
+        if mode == "egress":
+            subprocess.run([sys.executable, "tests/egress.py"], env=env, check=True, timeout=90)
+        elif mode == "bench":
+            subprocess.run([sys.executable, "tests/benchmark.py"], env=env, check=True)
+        else:
+            for cmd in (["sh", "tests/sdk.sh"], [sys.executable, "tests/sdk_extended.py"], [sys.executable, "tests/disconnect.py"],
+                        ["pnpm", "--dir", "sdk/typescript", "exec", "node", "../../tests/sdk_extended.mjs"]):
+                subprocess.run(cmd, env=env, check=True, timeout=150)
 
 
 if __name__ == "__main__":

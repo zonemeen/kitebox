@@ -9,11 +9,25 @@ import (
 	"time"
 )
 
-// Retry only deletes already authorized by If-Match. Release verifies the
-// immutable volume again, including after a controller restart or name reuse.
 func (m *Manager) maintain(ctx context.Context) error {
+	// A failed history purge must not prevent already accepted deletions.
+	var historyErr error
 	if m.HistoryRetention > 0 {
-		if err := m.purge(ctx, time.Now().Add(-m.HistoryRetention).Unix()); err != nil {
+		historyErr = m.purge(ctx, time.Now().Add(-m.HistoryRetention).Unix())
+	}
+	return errors.Join(historyErr, m.reclaimWorkspaces(ctx))
+}
+
+// Check ownership and idle time again on update in case another controller
+// reattached the workspace. Explicit If-Match deletions use the same retry path.
+func (m *Manager) reclaimWorkspaces(ctx context.Context) error {
+	if m.WorkspaceRetention > 0 {
+		cutoff := time.Now().Add(-m.WorkspaceRetention).Unix()
+		const idle = "owner='' AND idle_since>0 AND idle_since<=$1"
+		_, err := m.db.ExecContext(ctx, `UPDATE workspaces SET owner='deleting',retry_at=0
+			WHERE `+idle+` AND volume IN (SELECT volume FROM workspaces WHERE `+idle+`
+			ORDER BY idle_since LIMIT 16)`, cutoff)
+		if err != nil {
 			return err
 		}
 	}

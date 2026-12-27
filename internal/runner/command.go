@@ -10,11 +10,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/creack/pty"
 	"github.com/zonemeen/kitebox/internal/wire"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -40,6 +42,22 @@ func (j *job) launch(ctx context.Context, s *Server, req *wire.Command) (*exec.C
 		env = append(env, name+"="+val)
 	}
 	cmd := command(ctx, dir, env, req.Argv)
+	// exec.Command uses the Runner's PATH before Cmd.Env is applied. Resolve
+	// explicit overrides per process without mutating other concurrent jobs.
+	if path, ok := req.Env["PATH"]; ok && !strings.ContainsRune(req.Argv[0], '/') {
+		cmd.Err = exec.ErrNotFound
+		for _, element := range filepath.SplitList(path) {
+			candidate := filepath.Join(element, req.Argv[0])
+			check := candidate
+			if !filepath.IsAbs(check) {
+				check = filepath.Join(dir, candidate)
+			}
+			if _, err := exec.LookPath(check); err == nil {
+				cmd.Path, cmd.Err = candidate, nil
+				break
+			}
+		}
+	}
 	var in *os.File
 	var err error
 	if !req.Pty {
@@ -69,6 +87,15 @@ func (j *job) launch(ctx context.Context, s *Server, req *wire.Command) (*exec.C
 	if req.Pty {
 		cmd.SysProcAttr.Setpgid = false // Setsid creates the process group.
 		in, err = pty.StartWithSize(cmd, &pty.Winsize{Rows: 24, Cols: 80})
+		if err == nil {
+			// pty uses File.Fd for ioctls, which puts the master into
+			// blocking mode. Close must interrupt both a read and a full write
+			// if a background process keeps the slave open.
+			if err = unix.SetNonblock(int(in.Fd()), true); err != nil {
+				_ = cmd.Cancel()
+				_ = cmd.Wait()
+			}
+		}
 	} else {
 		err = cmd.Start()
 	}
@@ -169,7 +196,12 @@ func pumpInput(ctx context.Context, f *os.File, queue <-chan *wire.WriteInput, i
 			return
 		case in := <-queue:
 			if in.Rows != 0 {
-				_ = pty.Setsize(f, &pty.Winsize{Rows: uint16(in.Rows), Cols: uint16(in.Cols)})
+				// Resize without switching the master back to blocking I/O.
+				if conn, err := f.SyscallConn(); err == nil {
+					_ = conn.Control(func(fd uintptr) {
+						_ = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, &unix.Winsize{Row: uint16(in.Rows), Col: uint16(in.Cols)})
+					})
+				}
 			}
 			if len(in.Data) > 0 {
 				if _, err := f.Write(in.Data); err != nil {

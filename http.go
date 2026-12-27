@@ -118,25 +118,8 @@ func (m *Manager) Handler(auth Authenticate) http.Handler {
 		}
 		return reply(w, 202, b)
 	})
-	route("GET /v1/sandboxes", control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
-		q := r.URL.Query()
-		limit, offset := 50, 0
-		if q.Has("limit") {
-			limit, _ = strconv.Atoi(q.Get("limit"))
-		}
-		if q.Has("offset") {
-			var err error
-			offset, err = strconv.Atoi(q.Get("offset"))
-			if err != nil {
-				return ErrInvalid
-			}
-		}
-		items, err := m.List(r.Context(), t.Name, limit, offset)
-		if err != nil {
-			return err
-		}
-		return reply(w, 200, items)
-	})
+	route("GET /v1/sandboxes", control, listPage(m.List))
+	route("GET /v1/workspaces", control, listPage(m.ListWorkspaces))
 	const box = "/v1/sandboxes/{box}"
 	for _, op := range []string{"pause", "resume"} {
 		route("POST "+box+"/"+op, control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
@@ -239,6 +222,28 @@ func (m *Manager) Handler(auth Authenticate) http.Handler {
 	route(box+"/ports/{port}", streams, m.port)
 	route(box+"/ports/{port}/{path...}", streams, m.port)
 	return mux
+}
+
+func listPage[T any](load func(context.Context, string, int, int) ([]T, error)) handler {
+	return func(w http.ResponseWriter, r *http.Request, t Tenant) error {
+		q := r.URL.Query()
+		limit, offset := 50, 0
+		if q.Has("limit") {
+			limit, _ = strconv.Atoi(q.Get("limit"))
+		}
+		if q.Has("offset") {
+			var err error
+			offset, err = strconv.Atoi(q.Get("offset"))
+			if err != nil {
+				return ErrInvalid
+			}
+		}
+		items, err := load(r.Context(), t.Name, limit, offset)
+		if err != nil {
+			return err
+		}
+		return reply(w, 200, items)
+	}
 }
 
 type response struct {

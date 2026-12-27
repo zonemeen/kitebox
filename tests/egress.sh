@@ -20,7 +20,7 @@ cleanup(){
     rmdir "$tmp"
 }
 trap cleanup EXIT
-sed 's/ pypi.org / packages.test /' deploy/squid.conf > "$tmp/squid.conf"
+sed 's/ pypi.org / packages.test pypi.org /' deploy/squid.conf > "$tmp/squid.conf"
 chmod 644 "$tmp/squid.conf"
 testnet=$(docker network create --internal --subnet=192.0.2.0/24 "$name-fixture")
 origin=$(docker run --rm -d --network "$testnet" --network-alias packages.test --read-only \

@@ -1,6 +1,6 @@
 # Agent 会话与恢复
 
-以下接口需要从同一份源码构建控制服务、Linux Runner 和 SDK。安装脚本和下载链接仍指向 v0.1.0，该版本只提供基础接口。升级前备份数据库并停止旧控制服务。旧沙箱可以继续使用基础调用，使用新特性时请新建沙箱。
+以下接口使用 v1.0.0 源码中的控制服务、Linux Runner 和 SDK。v0.1.0 发布包只提供基础接口。旧沙箱可以继续使用原有功能，使用新特性时请新建沙箱。安装本地构建包、备份和回退步骤见[升级与验收](operations.md)。
 
 ```sh
 make build
@@ -55,7 +55,12 @@ try {
 
 | 操作 | Python | TypeScript |
 |---|---|---|
+| 分页查询本租户沙箱 | `Sandbox.list(limit=20, offset=0)` | `await Sandbox.list({limit: 20, offset: 0})` |
+| 查询保留工作区 | `Sandbox.list_workspaces()` | `await Sandbox.listWorkspaces()` |
+| 删除已卸载的工作区 | `Sandbox.delete_workspace(name, workspace_id)` | `await Sandbox.deleteWorkspace(name, workspaceId)` |
+| 读取 Prometheus 文本 | `Sandbox.metrics()` | `await Sandbox.metrics()` |
 | 接管已有沙箱 | `Sandbox.connect(box_id)` | `await Sandbox.connect(boxId)` |
+| 获取服务入口，另加认证头 | `box.port_url(4500)` | `box.portUrl(4500)` |
 | 续租至至少从现在起 600 秒 | `box.renew(600)` | `await box.renew(600)` |
 | 查询状态与执行余额 | `box.info()`、`box.budget()` | `await box.info()`、`await box.budget()` |
 | 取回任务 | `job = box.execution(run_id)` | `const job = box.execution(runId)` |
@@ -65,15 +70,17 @@ try {
 | 调整行列 | `job.resize(36, 96)` | `await job.resize(36, 96)` |
 | 暂停与恢复 | `box.pause()`、`box.resume()` | `await box.pause()`、`await box.resume()` |
 
-- 创建和启动命令在连接出错时最多用原键补发一次。事件流默认按最后收到的事件 ID 重连两次。仍无法确认时，`StreamError` 携带执行 ID 和游标，Python 字段为 `execution_id`、`last_event_id`，TypeScript 为 `executionId`、`lastEventId`。用原 ID 核实状态，避免重复运行有副作用的命令。
+- 创建沙箱和启动命令遇到连接中断、不完整响应或 502/503/504 时，用同一幂等键补发一次。两次都无法确认时，`SubmissionError` 会保留原键，包括 SDK 自动生成的键。Python 取 `idempotency_key`，TypeScript 取 `idempotencyKey`，恢复时保持所有参数和该键不变。
+- 事件流每 15 秒静默保活，SDK 连续约 30 秒收不到数据时断开，默认从最后收到的序号重连两次。仍无法确认时，`StreamError` 携带执行 ID 和游标，Python 字段为 `execution_id`、`last_event_id`，TypeScript 为 `executionId`、`lastEventId`。用原 ID 核实状态，避免重复运行有副作用的命令。
 - Runner 对每次执行保留最近 256 KiB 或 256 个事件。运行中的命令与最近完成的 16 个命令保留回放缓冲，较早命令保留摘要和结果。输出淘汰产生 `gap`。SDK 的 `wait` 和 `run` 默认合计收集最多 1 MiB 可用输出，可用 `max_output_bytes`、`maxOutputBytes` 调整。截断、历史输出缺失或只能取回终态时会标记截断。需要完整大文件时把产物写入工作区。沙箱关闭后只保留执行元数据。
 - `stdin` 可提供初始字符串或字节，默认写完关闭。加 `interactive` 后用 `write` 继续写入，最后发送 EOF。初始输入及每次写入各限 32 KiB，JSON 整体限 64 KiB。每个任务最多排队 8 次写入，204 表示入队，输入请求不自动重试。PTY 默认 24 行 80 列，标准错误合并到标准输出，EOF 发送 Ctrl-D。
-- `cwd` 必须为工作区内已有的相对目录。`env` 只影响这次执行的进程。控制服务不保存命令、输入和临时环境变量正文。避免向沙箱注入长期凭据。
+- `cwd` 必须为工作区内已有的相对目录。`env` 只影响这次执行的进程。覆盖 `PATH` 时，Runner 在该路径中查找命令名，相对条目以本次命令的工作目录为准。控制服务不保存命令、输入和临时环境变量正文。避免向沙箱注入长期凭据。
 - `Paused` 暂停 Runner 管理的命令进程组。租期、命令超时和配额占用继续，仍可查询、续读、取消、续租、销毁。暂停期间禁止新命令、新文件操作和新端口代理连接。已有连接和脱离进程组的进程不受暂停保证。配置常驻服务的沙箱不支持暂停。暂停与恢复需要当前版本，控制服务先提交期望状态，再签名通知 Runner。收到 503 后应重新查询状态并重试目标操作。
 
 ## 工作区、文件快照和预热
 
 - 创建时用 `workspace` 指定已授权的持久工作区名称。沙箱终止后可用 `box.release_workspace()` 或 `await box.releaseWorkspace()` 释放，SDK 从原沙箱记录读取工作区身份，使用 If-Match。即使调用进程退出，控制服务也会定期继续已受理的删除。工作区一旦删除，数据不可恢复。
+- 沙箱历史清理后，可用 `GET /v1/workspaces` 或上表的工作区查询方法找回 `name`、`workspace_id` 和状态。只删除已确认身份的 `idle` 工作区。若已进入 `deleting`，可用原 ID 重试。收到 412 表示同名工作区已经重建。两种列表默认每页 50 项，最大 100，`offset` 从 0 开始。
 - `list_files` / `listFiles`、`remove_file` / `removeFile` 用于列表和删除。目录上传使用 `upload_dir(local, path)` / `uploadDir(local, path)`，下载使用 `download_dir(local, path)` / `downloadDir(local, path)`。下载目标目录须不存在。上传逐个文件写入，失败时先前的成功写入会保留。
 - `snapshot(path)` 把普通文件读入 SDK 进程内的字节映射。`restore(files, path)` 逐文件覆盖，保留其他文件。`clone()` 以相同规格名称创建新沙箱并恢复文件。请在写入停止后调用。快照最多 64 MiB、1000 个条目，拒绝符号链接和特殊文件。文件快照不保留空目录、权限、时间戳、运行中的进程和内存。需要跨任务直接复用完整文件系统时选保留工作区。
 - Python 使用 `with SandboxPool(2) as pool`。TypeScript 先创建 `const pool = new SandboxPool(2)`，在 `try` 中执行 `await pool.fill()`，在 `finally` 中执行 `await pool.close()`，这样即使预热中途失败也能回收已创建的沙箱。预热池按当前租户、单一规格创建 1–16 个一次性沙箱。取出时调用 `take()`，用后由调用方关闭，手动 `fill()` 补充，空池按需新建。预热实例会占用配额并消耗租期，池关闭只清理未取出的沙箱。建议由一个调度者串行管理池。
@@ -84,6 +91,7 @@ try {
 |---|---|
 | Profile 的 `execution_limit` | 每个沙箱可接受 1–4096 个不同执行 ID，默认 128，续租不重置。并发上限为 8。`rejected` 的 `reason` 区分 `execution_limit` 与 `concurrency_limit`。临时并发拒绝后用新键重新申请，已拒绝的键始终返回原结果 |
 | 顶层 `history_retention_days` | 默认 0，永久保留。设为 1–36500 后，从确认终止开始计时，每分钟最多清理 100 个沙箱及相关执行、幂等键和审计。迁移旧终态记录从升级时开始计时。清理后重用旧键会创建新任务。先按需导出审计数据。活跃实例和保留工作区独立管理 |
+| 顶层 `workspace_retention_days` | 默认 0，永久保留。设为 1–36500 后，从确认卸载时间 `idle_since` 计算 `expires_at`。每个控制器每分钟最多认领 16 个到期空闲卷。再次挂载清除计时。旧版空闲卷从迁移时计时，后来开启或缩短保留期可能立即回收已过期卷。启用前先备份数据 |
 
 ### Docker 受控出网
 
@@ -97,6 +105,8 @@ try {
 
 ### 自动化验证
 
-- `make test` 运行静态检查与竞态测试。`make test-docker` 和 `make test-sdk` 使用默认 Python 镜像，后者自动建立临时控制服务和数据库，验证幂等、断流恢复、交互和文件操作。
-- `make test-egress` 用临时内部网络和本地回显服务验证代理允许与拒绝规则。它需要可用的测试网段 192.0.2.0/24 和已固定摘要的 Squid 镜像。
-- `make bench` 测试数据库幂等重试，并在已缓存镜像上运行并发 Docker 任务。用 `KB_CONCURRENCY=4 KB_ROUNDS=3 KB_COMMANDS=160 make bench` 测试长会话。报告包含 SDK 创建与回收时间、首个 stdout 事件、上传期间的续租和取消、容器 cgroup v2 内存、控制服务 RSS。容器内存采样包含采样命令自身，控制服务 RSS 不含宿主 Docker CLI。命令数量最多 4093，另有两次采样和一次取消任务。失败时命令返回非零退出码。增大并发前应检查宿主容量。
+- `make test` 运行静态检查、竞态与 OpenAPI 路由测试。`make test-docker` 和 `make test-sdk` 使用默认 Python 镜像，后者自动建立临时控制服务和数据库，验证幂等、断流恢复、交互和文件操作。
+- `make test-postgres test-faults test-compat` 验证双连接池并发、备份恢复、控制服务异常退出、实例丢失、旧版 API 和 SDK。兼容测试需要本地存在 `v0.1.0` 标签。
+- `make test-egress` 用临时内部网络和本地回显服务验证代理允许与拒绝规则。它需要可用的测试网段 192.0.2.0/24 和已固定摘要的 Squid 镜像。`KB_TEST_PUBLIC_EGRESS=1 make test-egress` 另用 HTTPS HEAD 验证 PyPI，推送到 main 时 CI 开启此检查。若 Docker DNS 将目标解析到 198.18.0.0/15 等合成网段，Squid 会拒绝，需在使用真实公网解析的测试节点验收。
+- `make bench` 测试数据库幂等重试和已缓存镜像的并发 Docker 任务。用 `KB_CONCURRENCY=4 KB_ROUNDS=3 KB_COMMANDS=160 make bench` 测试长会话。每箱可设 `KB_STREAMS=1…8` 条并发流，总流数最多 128。`KB_UPLOAD_MIB=1…48` 指定每箱上传和回读的数据量，同时最多 8 组传输。每箱最多 4093 条短命令，另有两次采样和一次取消任务。
+- 报告列出创建受理、就绪、首个 stdout、上传期间的续租、取消受理与退出、文件传输、销毁的样本数和 P50/P95/P99。cgroup v2 内存包含采样命令本身。控制服务和 Docker CLI 的 RSS 分开报告，多个进程的共享页可能重复计入。任务失败时测试返回非零退出码，增大并发前先检查宿主容量。
