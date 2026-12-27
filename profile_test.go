@@ -13,6 +13,10 @@ func TestProfile(t *testing.T) {
 		t.Fatal("unexpected defaults", p)
 	}
 	for _, invalid := range []string{
+		`{"https_proxy":"http://proxy:3128"}`,
+		`{"network":"private","https_proxy":"http://token@proxy:3128"}`,
+		`{"network":"private","https_proxy":"http://proxy:3128","env":{"HTTPS_PROXY":"override"}}`,
+		`{"execution_limit":-1}`, `{"execution_limit":4097}`,
 		`{"services":[{"name":"web","port":4500}]}`,
 		`{"services":[{"name":"web","port":8443,"argv":["start"]}]}`,
 		`{"services":[{"name":"web","port":4500,"argv":["start"],"restart_limit":-1}]}`,

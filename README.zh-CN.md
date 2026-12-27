@@ -4,7 +4,7 @@
 
 KiteBox 是面向 AI Agent 的轻量级沙箱框架，为每个任务提供有租期的 Linux 执行环境。你的应用可以启动和取消进程、断线后续读输出、传输文件，也可以保留工作区供后续任务使用。模型、工具选择和业务编排由应用管理。
 
-[本地启动](#本地启动) · [托管模式](#托管模式) · [API 契约](docs/openapi.yaml) · [架构设计与取舍](docs/architecture.md) · [集群部署](docs/kubernetes.md)
+[本地启动](#本地启动) · [托管模式](#托管模式) · [Agent 会话](docs/agent-sessions.md) · [API 契约](docs/openapi.yaml) · [架构设计与取舍](docs/architecture.md) · [集群部署](docs/kubernetes.md)
 
 | 部署方式 | 依赖 | 适用场景 |
 |---|---|---|
@@ -82,6 +82,22 @@ try {
 
 `create` 默认使用 `python` 规格，租期 300 秒，等待沙箱就绪后返回。用 `run(argv)` 执行其他命令，默认超时 30 秒。结果包含 `state`、`stdout`、`stderr` 和退出码（Python 为 `exit_code`，TypeScript 为 `exitCode`）。用 `write_file` / `read_file` 或 `writeFile` / `readFile` 传输字节。示例结束时会回收沙箱。
 
+### 多轮 Agent 会话（当前源码）
+
+以下能力需要从当前源码构建服务和 SDK，安装脚本使用的 v0.1.0 仍提供基础接口。完整用法见 [Agent 会话与恢复](docs/agent-sessions.md)。
+
+```python
+from kitebox import Sandbox
+
+with Sandbox.create() as box:
+    job = box.start(["cat"], interactive=True)
+    job.write("hello\n", eof=True)
+    result = job.wait()
+    print(result.stdout, result.exit_code, result.output_truncated)
+```
+
+保存沙箱和执行 ID 后，用 `Sandbox.connect(box_id).execution(run_id)` 恢复任务，`events(after=seq)` 从最后处理的序号继续。创建和执行可以显式传入幂等键。两套 SDK 支持续租、取消、暂停恢复、PTY、文件快照、克隆和一次性预热池。快照只包含普通文件。暂停作用于命令进程组，租约和超时继续计时，带常驻服务的规格不支持暂停。
+
 ### 运行示例
 
 安装对应 SDK 后，在仓库根目录运行 [examples](examples/) 中的示例。`run_code` 默认输出 `55`，也可以把 Agent 生成的 Python 代码作为第一个参数传入。`file_processing` 上传订单 CSV，在沙箱中计算总额并取回 `{"total": 22}`。
@@ -132,12 +148,12 @@ kb_wait Terminated
 ## 使用约定
 
 - 创建和执行返回 HTTP 202。创建后等待 `Ready`，删除后等待 `Terminated`。时间戳为 Unix 秒。续租提交当前 `version` 和新的 `expires_at`，从创建算起最长 24 小时。版本过旧或等待数据库锁期间租约已到期，返回 409。
-- 同一租户对同一目标重试创建或执行请求时，沿用原 `Idempotency-Key` 和参数即可获取原记录，沙箱终止后仍可查询。参数变化返回 409。新执行要求沙箱处于 `Ready` 且租约有效。常驻服务异常（`service_unhealthy`）时，只要租约有效且 Runner 可达，仍可查询、取消已有执行或续读事件流。
+- 同一租户对同一目标重试创建或执行请求时，沿用原 `Idempotency-Key` 和参数即可获取原记录，沙箱终止后在历史保留期内仍可查询。参数变化返回 409。新执行要求沙箱处于 `Ready` 且租约有效。常驻服务异常（`service_unhealthy`）时，只要租约有效且 Runner 可达，仍可查询、取消已有执行或续读事件流。
 - `argv` 是参数数组，默认工作目录是 `/work`。需要 shell 语义时由调用方明确选择镜像中提供的 shell。取消先于启动到达时，Runner 会记住该执行 ID，迟到的命令不会运行。运行中取消或超时会终止命令进程组，实际结果以执行终态为准。
-- SSE 使用 `Last-Event-ID` 续读。无输出时通过注释保活，不占用事件序号。每次执行最多保留最近 256 KiB 或 256 个事件，淘汰会报告 `gap`。
+- SSE 使用 `Last-Event-ID` 续读。无输出时通过注释保活，不占用事件序号。运行中和最近完成的 16 个命令各保留最近 256 KiB 或 256 个事件。淘汰会报告 `gap`，SDK 继续获取终态并标记输出截断。
 - 输出只保存在 Runner 内存中，请在它退出前取回所需输出。控制服务会在租约最后两秒和回收前补查未决执行，仍无法确认的结果记为 `unknown`，不会自动重跑命令。
 - 工作区相对路径通过 Go `os.Root` 解析。上传使用同目录临时文件并原子替换，单次最多 64 MiB。列目录最多 1000 项，删除仅支持文件和空目录。
-- 每个实例最多同时运行 8 个进程组，累计接受 128 个执行 ID。达到上限时新执行的状态为 `rejected`。SSE 单流限速 4 MiB/s，控制请求、文件、事件流分别保留独立并发预算。
+- 每个实例最多同时运行 8 个进程组，默认累计接受 128 个执行 ID，规格的 `execution_limit` 可设为 1–4096。达到上限时新执行的状态为 `rejected`，`reason` 区分并发与累计上限。SSE 单流限速 4 MiB/s，控制请求、文件、事件流分别保留独立并发预算。
 - `/healthz` 检查 HTTP 进程，`/readyz` 检查状态库，`/metrics` 提供需要认证的 Prometheus 请求计数。就绪探针不代表某个沙箱可用。
 
 ## 配置与信任边界
@@ -151,6 +167,7 @@ kb_wait Terminated
 | `listen`、`cert`、`key` | 监听地址与 PEM 文件路径。非回环地址必须配置服务端 TLS |
 | `runner`、`docker_context` | 单机 Runner 绝对路径或相对启动目录的路径，默认使用当前 Docker context。守护进程需要能只读挂载这个文件 |
 | `KITEBOX_DB` | 单机默认使用 `.kitebox/state.db`，托管模式默认使用 `.kitebox/hosted.db`。每个本地库由一个控制服务独占。集群使用共享 PostgreSQL URL |
+| `history_retention_days` | 顶层设置，默认 0 永久保留。1–36500 天后清理终止实例、执行、幂等及审计记录。清理后旧幂等键会视为新操作 |
 | `workspace_limit` | 每租户最多保留多少工作区，默认 0。开启后创建时传入 `workspace` 名称，按租户隔离，同名工作区同一时间只挂载一次 |
 
 ### 托管模式
@@ -190,6 +207,7 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 }
 ```
 
+- **受控出网**可选[独立的 Docker 内部网络和 HTTPS 代理](docs/agent-sessions.md#docker-受控出网)。只有通过网络检查的单机规格可以启用 `https_proxy`。
 - **网络**默认使用 `none`。Docker 加入已有的 `web` 网络。共享网桥可能允许出网和成员互访，建议使用专用网络并通过防火墙或代理限制目的地址。Kubernetes 设置 `kitebox.io/network=web` 标签。在[默认隔离策略](deploy/isolation.yaml)之外应用[出网策略示例](deploy/egress.yaml)，可放行集群 DNS 和排除指定网段后的 IPv4 TCP 443。
 - **服务端口**默认关闭。让服务在沙箱内监听 `127.0.0.1`，启动后向 `/v1/sandboxes/{box}/ports/4500/` 发送带认证的 HTTP 请求或 WebSocket 握手。Runner 通过原有私有通道转发后续路径和查询参数，无需发布宿主端口或创建 Kubernetes Service。连接最晚在建立时的租约截止时间关闭，续租后重连可使用新期限。沙箱响应中的 `ports` 列出允许的端口，范围为 1024–65535，保留 8443。代理移除控制面认证头和 Cookie。上游需要单独认证时，用 `X-KiteBox-Service-Authorization` 指定其 Authorization 值。
 - **运行环境**的工作目录、默认 HOME 和文件接口根目录由 `work_dir` 统一指定，默认 `/work`。UID 默认 65532，GID 默认跟随 UID。重挂工作区时应保持一致。`tmp_mib` 设置 `/tmp` 容量，默认 32 MiB。额外挂载可以指定独立内存盘容量，也可以只读挂载已有 Docker 卷或 PVC。路径必须为绝对路径且互不嵌套。`env` 会出现在规格快照和 Runner 参数中，仅用于非敏感配置。
@@ -228,7 +246,7 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 
 工作区默认使用临时存储。保留工作区时，Docker 使用具名卷，Kubernetes 使用 PVC。创建或查询沙箱返回的 `workspace_id` 在重挂后保持不变，同名重建会分配新 ID。已使用的卷缺失时，沙箱会以 `workspace_missing` 结束，工作区记录保留供恢复。Docker 普通具名卷没有目录级容量硬限制，仅在可信场景或有独立存储配额时开启。
 
-销毁沙箱后，可调用 `DELETE /v1/workspaces/{name}` 释放工作区。必须携带 `If-Match: "<workspace_id>"`，包括双引号。收到 `409 pending` 时用原 ID 重试，204 表示已释放。缺少请求头返回 428，同名工作区已重建返回 412，此时应停止重试。
+销毁沙箱后，可调用 `DELETE /v1/workspaces/{name}` 释放工作区。必须携带 `If-Match: "<workspace_id>"`，包括双引号。控制服务会定期重试已受理的删除。收到 `409 pending` 时用原 ID 重试，204 表示已释放。缺少请求头返回 428，同名工作区已重建返回 412，此时应停止重试。
 
 ### 升级与运维
 
@@ -244,6 +262,9 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 |---|---|
 | `make build` | 本机控制服务与 Linux Runner。交叉编译时可设 `RUNNER_ARCH=amd64` 或 `arm64` |
 | `make release` | 在 `dist/` 生成四个单机压缩包、两个 SDK 安装包和 SHA-256 校验清单。另需 uv、Node.js 22.13+ 和 pnpm 11 |
+| `make test-sdk` | 从源码构建并启动临时控制服务，验证两套 SDK 的断线恢复、交互、配额、工作区和文件快照 |
+| `make test-egress` | 在临时隔离网桥上测试代理白名单及配置拒绝 |
+| `make bench` | 运行幂等基准和可调并发的 Docker 混合负载，见[验证方法](docs/agent-sessions.md#自动化验证) |
 | `./tests/sdk.sh` | 在已安装两个 SDK 的环境中，使用运行中的控制服务验证命令、文件、超时和回收 |
 | `make cluster` | 含 Kubernetes 适配器的 Linux 控制服务与 Runner |
 | `make test` | 静态检查、Go 竞态检测、SQLite、执行器、认证、集群资源与证书测试 |

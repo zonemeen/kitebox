@@ -17,9 +17,9 @@ with Sandbox.create() as box:
     assert box.run(["sleep", "5"], timeout_seconds=1).state == "timed_out"
 PY
 
-node --input-type=module <<'JS'
+pnpm --dir sdk/typescript exec node --input-type=module <<'JS'
 import assert from 'node:assert/strict'
-import { Sandbox } from '@kitebox/sdk'
+const { Sandbox } = await import(process.env.KITEBOX_SDK_MODULE ?? '@kitebox/sdk')
 
 const box = await Sandbox.create()
 try {

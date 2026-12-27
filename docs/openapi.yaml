@@ -68,7 +68,7 @@ paths:
       - $ref: '#/components/parameters/Box'
     post:
       operationId: renewSandbox
-      description: 仅可延长有效的 Ready 租约。取得行锁后校验版本和到期时间。版本过旧或租约到期返回 409，到期时间不变时仍须提供当前版本。若续租已写入但 Runner 未确认，返回 503。重新查询当前版本后可重试相同目标时间。
+      description: 仅可延长有效的 Ready 或 Paused 租约。取得行锁后校验版本和到期时间。版本过旧或租约到期返回 409，到期时间不变时仍须提供当前版本。若续租已写入但 Runner 未确认，返回 503。重新查询当前版本后可重试相同目标时间。
       requestBody:
         required: true
         content:
@@ -83,12 +83,50 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/Box'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/pause:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+    post:
+      operationId: pauseSandbox
+      description: 暂停 Runner 管理的命令进程组。租约与命令超时继续计时，支持查询、续读、取消和续租。常驻服务规格和旧 Runner 返回 409。503 时先查询状态与版本。
+      requestBody: {$ref: '#/components/requestBodies/Version'}
+      responses:
+        '200': {$ref: '#/components/responses/Box'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/resume:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+    post:
+      operationId: resumeSandbox
+      description: 恢复当前版本暂停的进程组，不延长租约。503 时先查询状态与版本。
+      requestBody: {$ref: '#/components/requestBodies/Version'}
+      responses:
+        '200': {$ref: '#/components/responses/Box'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/budget:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+    get:
+      operationId: getExecutionBudget
+      description: 向 Runner 实时查询本沙箱累计执行 ID 的预算。续租与取消均不重置预算。
+      responses:
+        '200':
+          description: 累计上限和剩余额度
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [execution_limit, executions_remaining]
+                properties:
+                  execution_limit: {type: integer, minimum: 1, maximum: 4096}
+                  executions_remaining: {type: integer, minimum: 0}
+        default: {$ref: '#/components/responses/Error'}
   /v1/sandboxes/{box}/executions:
     parameters:
       - $ref: '#/components/parameters/Box'
     post:
       operationId: startExecution
-      description: 新执行要求沙箱处于 Ready 且租约有效。以相同幂等键和参数重试可获取原记录，沙箱终止后仍有效。参数变化返回 409。
+      description: 新执行要求沙箱处于 Ready 且租约有效。以相同幂等键和参数重试可获取原记录，沙箱终止后在历史保留期内仍有效。参数变化返回 409。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -102,6 +140,14 @@ paths:
               properties:
                 argv: {type: array, minItems: 1, items: {type: string}}
                 timeout_seconds: {type: integer, minimum: 1, maximum: 86400}
+                cwd: {type: string, description: 工作区内已存在的相对目录}
+                env:
+                  type: object
+                  propertyNames: {pattern: '^[A-Za-z_][A-Za-z0-9_]*$'}
+                  additionalProperties: {type: string}
+                stdin: {type: string, contentEncoding: base64, description: 初始输入最多 32 KiB。整个 JSON 请求最多 64 KiB}
+                interactive: {type: boolean, default: false, description: 保持输入管道开启}
+                pty: {type: boolean, default: false, description: 分配 24 行 80 列的交互终端，标准错误并入标准输出}
       responses:
         '202': {$ref: '#/components/responses/Execution'}
         default: {$ref: '#/components/responses/Error'}
@@ -119,6 +165,42 @@ paths:
       description: 取消先于启动到达时阻止该执行启动。运行中的命令以最后查询到的终态为准。旧 Runner 尚未接收执行时返回 409 pending，可重试取消。
       responses:
         '200': {$ref: '#/components/responses/Execution'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/sandboxes/{box}/executions/{run}/input:
+    parameters:
+      - $ref: '#/components/parameters/Box'
+      - $ref: '#/components/parameters/Run'
+    post:
+      operationId: writeInput
+      description: 对已开启交互输入的运行中命令追加字节或向 PTY 发送窗口尺寸。请求不幂等，丢失响应时不得自动重发。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  anyOf:
+                    - required: [data]
+                      properties:
+                        data: {minLength: 1}
+                    - required: [eof]
+                      properties:
+                        eof: {const: true}
+                  properties:
+                    data: {type: string, contentEncoding: base64, description: 最多 32 KiB}
+                    eof: {type: boolean, default: false, description: 关闭管道或向终端发送 Ctrl-D}
+                - type: object
+                  additionalProperties: false
+                  required: [rows, cols]
+                  properties:
+                    rows: {type: integer, minimum: 1, maximum: 4096}
+                    cols: {type: integer, minimum: 1, maximum: 4096}
+      responses:
+        '204': {description: 已入队}
+        '409': {description: 执行未运行或不接受这种输入}
+        '429': {description: 输入队列或请求并发已满}
         default: {$ref: '#/components/responses/Error'}
   /v1/sandboxes/{box}/executions/{run}/events:
     parameters:
@@ -217,6 +299,7 @@ paths:
                         name: {type: string}
                         size: {type: integer, default: 0}
                         directory: {type: boolean, default: false}
+                        special: {type: boolean, default: false, description: 符号链接或其他特殊文件}
         default: {$ref: '#/components/responses/Error'}
   /v1/workspaces/{name}:
     delete:
@@ -235,6 +318,17 @@ paths:
         '428': {description: 未提供 If-Match}
         default: {$ref: '#/components/responses/Error'}
 components:
+  requestBodies:
+    Version:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [version]
+            properties:
+              version: {type: integer, format: int64, minimum: 1}
   securitySchemes:
     bearer: {type: http, scheme: bearer}
     workload: {type: mutualTLS}
@@ -292,6 +386,9 @@ components:
         startup_ms: {type: integer, description: 创建至首次就绪的估算毫秒数，创建时间精度为秒}
         cpu_usage_usec: {type: integer, description: 沙箱累计 CPU 微秒数}
         memory_bytes: {type: integer, description: 沙箱当前内存字节数}
+        execution_limit: {type: integer, minimum: 1, maximum: 4096, description: 当前沙箱的累计执行 ID 上限}
+        executions_remaining: {type: integer, minimum: 0, description: 采样时的剩余额度，实时值见 getExecutionBudget}
+        paused: {type: boolean, default: false, description: 采样时 Runner 是否已暂停命令进程组}
         services:
           type: array
           items: {$ref: '#/components/schemas/ServiceStatus'}
@@ -308,7 +405,7 @@ components:
         workspace: {type: string}
         health: {$ref: '#/components/schemas/Health'}
         workspace_id: {type: string, pattern: '^[0-9a-f]{32}$', description: 保留工作区的唯一标识，重新挂载时保持不变}
-        state: {enum: [Provisioning, Ready, Unavailable, Terminating, Terminated]}
+        state: {enum: [Provisioning, Ready, Paused, Unavailable, Terminating, Terminated]}
         reason: {type: string, description: service_unhealthy 表示常驻服务异常，租约有效且 Runner 可达时仍可查询、取消已有执行或续读事件。service_failed 表示常驻服务重试耗尽，workspace_missing 表示已有工作区的存储缺失或不匹配}
         version: {type: integer}
         created_at: {type: integer, format: int64}
@@ -320,3 +417,4 @@ components:
         id: {type: string}
         state: {enum: [dispatching, running, exited, canceled, timed_out, failed, rejected, unknown]}
         exit_code: {type: integer}
+        reason: {type: string, description: execution_limit 为累计额度耗尽，concurrency_limit 为并发已满，paused 为已暂停，paused_before_spawn 为接受命令后在进程启动前暂停，start_failed 为启动失败}

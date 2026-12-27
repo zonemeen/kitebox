@@ -3,6 +3,7 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"os/exec"
 	"sync"
@@ -18,9 +19,10 @@ import (
 )
 
 const (
-	maxOutput = 256 << 10
-	maxEvents = 256
-	maxJobs   = 128
+	maxOutput  = 256 << 10
+	maxEvents  = 256
+	maxJobs    = wire.DefaultExecutionLimit
+	maxReplays = 16
 )
 
 type Server struct {
@@ -30,6 +32,10 @@ type Server struct {
 	env       []string
 	mu        sync.Mutex
 	jobs      map[string]*job
+	limit     int
+	completed []*job
+	version   int64
+	paused    bool
 	slots     chan struct{}
 	services  []*service
 	verifyKey []byte
@@ -39,51 +45,84 @@ type Server struct {
 
 func New(id string, root *os.Root, env ...string) *Server {
 	defaults := []string{"HOME=" + root.Name(), "TMPDIR=/tmp", "PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8"}
-	return &Server{id: id, root: root, env: append(defaults, env...), jobs: make(map[string]*job), slots: make(chan struct{}, 8)}
+	return &Server{id: id, root: root, env: append(defaults, env...), limit: maxJobs, jobs: make(map[string]*job), slots: make(chan struct{}, 8)}
 }
 
 type job struct {
-	mu      sync.Mutex
-	command *wire.Command
-	result  *wire.Result
-	cancel  context.CancelFunc
-	changed chan struct{}
-	events  []*wire.Event
-	bytes   int
-	seq     uint64
+	mu       sync.Mutex
+	digest   [32]byte
+	pid      int
+	input    chan *wire.WriteInput
+	terminal bool
+	closed   bool
+	result   *wire.Result
+	cancel   context.CancelFunc
+	changed  chan struct{}
+	events   []*wire.Event
+	bytes    int
+	seq      uint64
 }
 
 func (s *Server) Start(_ context.Context, req *wire.Command) (*wire.Result, error) {
-	if req.Id == "" || len(req.Argv) == 0 || req.Argv[0] == "" || req.Timeout < 1 || req.Timeout > 86400 {
+	if !req.Valid() {
 		return nil, status.Error(codes.InvalidArgument, "invalid command")
 	}
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(req)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid command")
+	}
+	digest := sha256.Sum256(raw)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if j := s.jobs[req.Id]; j != nil {
-		if j.command != nil && !proto.Equal(j.command, req) {
+		if j.digest != [32]byte{} && j.digest != digest {
 			return nil, status.Error(codes.AlreadyExists, "execution conflict")
 		}
 		return j.snapshot(), nil
 	}
+	if s.paused {
+		return &wire.Result{Id: req.Id, State: "rejected", Reason: "paused"}, nil
+	}
 	// IDs live for the whole sandbox lifetime. Evicting one would allow a replay.
-	if len(s.jobs) >= maxJobs {
-		return nil, status.Error(codes.ResourceExhausted, "execution budget exhausted")
+	if len(s.jobs) >= s.limit {
+		return &wire.Result{Id: req.Id, State: "rejected", Reason: "execution_limit"}, nil
 	}
 	select {
 	case s.slots <- struct{}{}:
 	default:
-		return nil, status.Error(codes.ResourceExhausted, "too many concurrent processes")
+		return &wire.Result{Id: req.Id, State: "rejected", Reason: "concurrency_limit"}, nil
 	}
 	// Execution belongs to the sandbox, not to the initiating HTTP connection.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(req.Timeout)*time.Second)
-	j := &job{command: req, result: &wire.Result{Id: req.Id, State: "running"}, cancel: cancel, changed: make(chan struct{})}
+	j := &job{digest: digest, result: &wire.Result{Id: req.Id, State: "running"}, cancel: cancel, changed: make(chan struct{}), terminal: req.Pty}
+	if req.Interactive || req.Pty {
+		j.input = make(chan *wire.WriteInput, 8)
+	}
 	s.jobs[req.Id] = j
 	go func() {
-		defer func() { <-s.slots }()
 		defer cancel()
-		j.run(ctx, s.root.Name(), s.env)
+		j.run(ctx, s, req)
+		<-s.slots
+		s.remember(j)
 	}()
 	return j.snapshot(), nil
+}
+
+// Retain only a digest and terminal result for older executions. Subscribers
+// whose cursor is behind the retained tail receive the usual gap then result.
+func (s *Server) remember(j *job) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.completed = append(s.completed, j)
+	if len(s.completed) <= maxReplays {
+		return
+	}
+	old := s.completed[0]
+	s.completed = s.completed[1:]
+	old.mu.Lock()
+	defer old.mu.Unlock()
+	old.events = []*wire.Event{old.events[len(old.events)-1]}
+	old.bytes = 0
 }
 
 func command(ctx context.Context, dir string, env, argv []string) *exec.Cmd {
@@ -94,33 +133,6 @@ func command(ctx context.Context, dir string, env, argv []string) *exec.Cmd {
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
 	return cmd
-}
-
-func (j *job) run(ctx context.Context, dir string, env []string) {
-	cmd := command(ctx, dir, env, j.command.Argv)
-	cmd.Stdout = output{j, "stdout"}
-	cmd.Stderr = output{j, "stderr"}
-	err := cmd.Run()
-	if cmd.Process != nil {
-		_ = cmd.Cancel()
-	}
-	res := &wire.Result{Id: j.command.Id, State: "exited"}
-	switch ctx.Err() {
-	case context.Canceled:
-		res.State = "canceled"
-	case context.DeadlineExceeded:
-		res.State = "timed_out"
-	default:
-		if err != nil && cmd.ProcessState == nil {
-			res.State = "failed"
-		} else {
-			res.ExitCode = proto.Int32(int32(cmd.ProcessState.ExitCode()))
-		}
-	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.result = res
-	j.append(&wire.Event{Stream: "result", Result: res})
 }
 
 type output struct {
@@ -183,14 +195,18 @@ func (s *Server) Cancel(_ context.Context, r *wire.Key) (*wire.Result, error) {
 	if j == nil {
 		// The manager has recorded this ID, but Cancel can arrive before Start.
 		// Reserve the result under the same lock and budget used for admission.
-		if len(s.jobs) >= maxJobs {
+		if len(s.jobs) >= s.limit {
 			return nil, status.Error(codes.ResourceExhausted, "execution budget exhausted")
 		}
 		j = &job{result: &wire.Result{Id: r.Id, State: "canceled"}, changed: make(chan struct{})}
 		j.append(&wire.Event{Stream: "result", Result: j.result})
 		s.jobs[r.Id] = j
-	} else if j.cancel != nil {
-		j.cancel()
+	} else {
+		j.mu.Lock()
+		if j.cancel != nil {
+			j.cancel()
+		}
+		j.mu.Unlock()
 	}
 	return j.snapshot(), nil
 }

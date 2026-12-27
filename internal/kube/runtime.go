@@ -74,6 +74,9 @@ func (r *Runtime) pod(ctx context.Context, i kitebox.Instance) (*v1.Pod, error) 
 }
 
 func (r *Runtime) Ensure(ctx context.Context, i kitebox.Instance) (string, error) {
+	if i.Profile.HTTPSProxy != "" {
+		return "", kitebox.ErrIsolation
+	}
 	p, err := r.pod(ctx, i)
 	if errors.Is(err, kitebox.ErrGone) && i.UID == "" {
 		if err = r.checkPolicy(ctx); err != nil {

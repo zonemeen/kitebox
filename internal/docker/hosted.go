@@ -11,7 +11,7 @@ import (
 
 // HostedProfile is also applied to snapshots recovered from the state database.
 func HostedProfile(p kitebox.Profile) bool {
-	return p.RuntimeClass == "runsc" && p.WithDefaults().Network == "none" &&
+	return p.RuntimeClass == "runsc" && p.WithDefaults().Network == "none" && p.HTTPSProxy == "" &&
 		len(p.Ports) == 0 && len(p.Mounts) == 0 && p.SeccompProfile == ""
 }
 

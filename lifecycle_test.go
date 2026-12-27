@@ -213,7 +213,7 @@ func TestUpgradeExistingState(t *testing.T) {
 	// A later release left initialized false when a service failed before Ready.
 	if _, err := db.Exec(`UPDATE boxes SET uid='previous',reason='service_failed';
 	UPDATE workspaces SET initialized=FALSE;
-	INSERT INTO workspaces VALUES('alpha','unused','new','',FALSE)`); err != nil {
+	INSERT INTO workspaces(tenant,name,volume,owner,initialized) VALUES('alpha','unused','new','',FALSE)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := initSchema(db, false); err != nil {

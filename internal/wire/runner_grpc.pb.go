@@ -23,6 +23,7 @@ const (
 	Runner_Start_FullMethodName  = "/kitebox.v1.Runner/Start"
 	Runner_Status_FullMethodName = "/kitebox.v1.Runner/Status"
 	Runner_Cancel_FullMethodName = "/kitebox.v1.Runner/Cancel"
+	Runner_Input_FullMethodName  = "/kitebox.v1.Runner/Input"
 	Runner_Follow_FullMethodName = "/kitebox.v1.Runner/Follow"
 	Runner_Read_FullMethodName   = "/kitebox.v1.Runner/Read"
 	Runner_Write_FullMethodName  = "/kitebox.v1.Runner/Write"
@@ -39,6 +40,7 @@ type RunnerClient interface {
 	Start(ctx context.Context, in *Command, opts ...grpc.CallOption) (*Result, error)
 	Status(ctx context.Context, in *Key, opts ...grpc.CallOption) (*Result, error)
 	Cancel(ctx context.Context, in *Key, opts ...grpc.CallOption) (*Result, error)
+	Input(ctx context.Context, in *WriteInput, opts ...grpc.CallOption) (*Empty, error)
 	Follow(ctx context.Context, in *Cursor, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Event], error)
 	Read(ctx context.Context, in *Key, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Chunk], error)
 	Write(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[Chunk, Empty], error)
@@ -90,6 +92,16 @@ func (c *runnerClient) Cancel(ctx context.Context, in *Key, opts ...grpc.CallOpt
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Result)
 	err := c.cc.Invoke(ctx, Runner_Cancel_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *runnerClient) Input(ctx context.Context, in *WriteInput, opts ...grpc.CallOption) (*Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Empty)
+	err := c.cc.Invoke(ctx, Runner_Input_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +200,7 @@ type RunnerServer interface {
 	Start(context.Context, *Command) (*Result, error)
 	Status(context.Context, *Key) (*Result, error)
 	Cancel(context.Context, *Key) (*Result, error)
+	Input(context.Context, *WriteInput) (*Empty, error)
 	Follow(*Cursor, grpc.ServerStreamingServer[Event]) error
 	Read(*Key, grpc.ServerStreamingServer[Chunk]) error
 	Write(grpc.ClientStreamingServer[Chunk, Empty]) error
@@ -216,6 +229,9 @@ func (UnimplementedRunnerServer) Status(context.Context, *Key) (*Result, error) 
 }
 func (UnimplementedRunnerServer) Cancel(context.Context, *Key) (*Result, error) {
 	return nil, status.Error(codes.Unimplemented, "method Cancel not implemented")
+}
+func (UnimplementedRunnerServer) Input(context.Context, *WriteInput) (*Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method Input not implemented")
 }
 func (UnimplementedRunnerServer) Follow(*Cursor, grpc.ServerStreamingServer[Event]) error {
 	return status.Error(codes.Unimplemented, "method Follow not implemented")
@@ -328,6 +344,24 @@ func _Runner_Cancel_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Runner_Input_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WriteInput)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RunnerServer).Input(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Runner_Input_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RunnerServer).Input(ctx, req.(*WriteInput))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Runner_Follow_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(Cursor)
 	if err := stream.RecvMsg(m); err != nil {
@@ -422,6 +456,10 @@ var Runner_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Cancel",
 			Handler:    _Runner_Cancel_Handler,
+		},
+		{
+			MethodName: "Input",
+			Handler:    _Runner_Input_Handler,
 		},
 		{
 			MethodName: "List",

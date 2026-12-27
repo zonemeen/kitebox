@@ -24,6 +24,7 @@ type Profile struct {
 	DiskMiB        int               `json:"disk_mib"`
 	RuntimeClass   string            `json:"runtime_class,omitempty"`
 	Network        string            `json:"network,omitempty"`
+	HTTPSProxy     string            `json:"https_proxy,omitempty"`
 	Ports          []int             `json:"ports,omitempty"`
 	Services       []Service         `json:"services,omitempty"`
 	WorkDir        string            `json:"work_dir,omitempty"`
@@ -33,6 +34,7 @@ type Profile struct {
 	Mounts         []Mount           `json:"mounts,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	SeccompProfile string            `json:"seccomp_profile,omitempty"`
+	ExecutionLimit int               `json:"execution_limit,omitempty"`
 }
 
 // A mount is either an existing read-only volume or a private memory filesystem.
@@ -44,6 +46,9 @@ type Mount struct {
 
 // WithDefaults also handles existing sandbox records created before these options.
 func (p Profile) WithDefaults() Profile {
+	if p.ExecutionLimit == 0 {
+		p.ExecutionLimit = wire.DefaultExecutionLimit
+	}
 	if p.WorkDir == "" {
 		p.WorkDir = "/work"
 	}
@@ -70,6 +75,7 @@ var (
 func (p Profile) valid() bool {
 	p = p.WithDefaults()
 	if !image.MatchString(p.Image) ||
+		p.ExecutionLimit < 1 || p.ExecutionLimit > wire.MaxExecutionLimit ||
 		p.CPUMillis < 10 || p.CPUMillis > 128000 ||
 		p.MemoryMiB < 64 || p.MemoryMiB > 1048576 ||
 		p.DiskMiB < 1 || p.DiskMiB > 1048576 ||
@@ -79,6 +85,17 @@ func (p Profile) valid() bool {
 		!resourceName.MatchString(p.Network) || p.Network == "host" || p.Network == "default" ||
 		(p.SeccompProfile != "" && (!fs.ValidPath(p.SeccompProfile) || !strings.HasSuffix(p.SeccompProfile, ".json"))) {
 		return false
+	}
+	if p.HTTPSProxy != "" {
+		u, err := url.Parse(p.HTTPSProxy)
+		if err != nil || p.Network == "none" || !resourceName.MatchString(u.Hostname()) || u.Port() != "3128" || p.HTTPSProxy != "http://"+u.Hostname()+":3128" {
+			return false
+		}
+		for k := range p.Env {
+			if strings.EqualFold(k, "https_proxy") {
+				return false
+			}
+		}
 	}
 	for i, port := range p.Ports {
 		if !wire.ServicePort(port) || slices.Contains(p.Ports[:i], port) {
@@ -145,16 +162,22 @@ func (i Instance) RunnerArgs(mode string) []string {
 	p := i.Profile.WithDefaults()
 	args := []string{mode, i.ID, p.WorkDir}
 	options := wire.Launch{Services: p.Services}
+	if p.ExecutionLimit != wire.DefaultExecutionLimit {
+		options.ExecutionLimit = p.ExecutionLimit
+	}
 	if i.leaseKey != "" {
 		options.ExpiresAt = i.Expires
 		options.VerifyKey = i.signer().Public().(ed25519.PublicKey)
 	}
-	if len(options.Services) > 0 || options.ExpiresAt > 0 {
+	if len(options.Services) > 0 || options.ExpiresAt > 0 || options.ExecutionLimit != 0 {
 		raw, _ := json.Marshal(options)
 		args = append(args, "--launch="+string(raw))
 	}
 	for _, k := range slices.Sorted(maps.Keys(p.Env)) {
 		args = append(args, k+"="+p.Env[k])
+	}
+	if p.HTTPSProxy != "" {
+		args = append(args, "HTTPS_PROXY="+p.HTTPSProxy, "https_proxy="+p.HTTPSProxy)
 	}
 	return args
 }

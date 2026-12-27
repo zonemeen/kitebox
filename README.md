@@ -84,6 +84,30 @@ try {
 
 `create` waits for a ready sandbox with the `python` profile and a 300-second lease by default. Use `run(argv)` for other commands. The default execution timeout is 30 seconds. Results include `state`, `stdout`, `stderr`, and `exit_code` (Python) or `exitCode` (TypeScript). Transfer bytes with `write_file` / `read_file` or `writeFile` / `readFile`. Both examples clean up the sandbox.
 
+### Multi-turn sessions (source build)
+
+Build the controller, Runner and SDKs from the same checkout for the following features. The installer still targets v0.1.0. See the [session guide in Chinese](docs/agent-sessions.md) and the [HTTP contract](docs/openapi.yaml).
+
+```ts
+import { Sandbox } from './sdk/typescript/dist/index.js'
+
+const box = await Sandbox.create()
+try {
+  const job = await box.start(['cat'], { interactive: true })
+  await job.write('hello\n', true)
+  const result = await job.wait()
+  console.log(result.stdout, result.exitCode, result.outputTruncated)
+} finally {
+  await box.close()
+}
+```
+
+- Supply `idempotency_key` (Python) or `idempotencyKey` (TypeScript) to create and start. Keep the sandbox ID, execution ID and last processed event sequence. Reconnect with `Sandbox.connect(id)`, then call `box.execution(runId).events(after)`. Both clients retry a lost submission once with the same key and resume interrupted streams twice. Use `status()`, `cancel()` and `wait()` on the handle. The default collection limit is 1 MiB across both output streams. A gap or a local limit sets the truncation flag and preserves the terminal result when available.
+- Commands accept a workspace-relative `cwd`, per-command `env`, initial `stdin` and optional `interactive` or `pty` mode. Each input chunk accepts up to 32 KiB, within a 64 KiB JSON request. Call `write` to send input and `resize(rows, cols)` for PTYs. Acknowledgement means queued. Avoid replaying input after connection loss.
+- Use `info()`, `budget()`, `renew(seconds)`, `pause()` and `resume()` on the sandbox. Pausing stops managed command groups while leases, timeouts and resource reservations continue. Existing connections and detached processes can remain active. Profiles with managed services cannot pause.
+- Use `workspace` on creation for durable storage. After closing the sandbox, call `release_workspace()` or `releaseWorkspace()` to delete the volume. Directory upload and download use `upload_dir` and `download_dir` or `uploadDir` and `downloadDir`. Download into a new directory. `snapshot()`, `restore(files)` and `clone()` copy ordinary files via SDK memory, up to 64 MiB and 1,000 entries. Quiesce writers first. Empty directories, modes and process state are excluded. Special files and symlinks are rejected.
+- Use `SandboxPool` for an optional reserve of 1–16 fresh, leased boxes of a single profile. Call `fill()` to populate or replenish, `take()` to claim once, and `close()` to discard the unused reserve. The caller closes every claimed box. In TypeScript, await these calls. The default deployment starts no pool.
+
 ### Run the examples
 
 After installing your SDK, run the [examples](examples/) from the repository root. `run_code` prints `55` by default or accepts your agent’s Python source as its first argument. `file_processing` uploads a CSV of orders, computes the total in the sandbox, and downloads `{"total": 22}`.
@@ -136,12 +160,12 @@ Stopping the controller leaves the sandboxes and state database intact. The cont
 ## API behavior and limits
 
 - Creating a sandbox or starting an execution returns HTTP 202. Wait for `Ready` before using the sandbox and for `Terminated` after requesting deletion. Timestamps are Unix seconds. Renew with the current `version` and an `expires_at` up to 24 hours from creation. A stale version or a lease that expires while waiting for the database lock returns 409.
-- Retry a create or execution request for the same tenant and target with the original `Idempotency-Key` and parameters. KiteBox returns the stored record even after termination. Changing the parameters returns 409. New executions require a `Ready` sandbox with a valid lease. During `service_unhealthy`, you can still query, cancel or stream existing executions while the lease is valid and the Runner is reachable.
+- Retry a create or execution request for the same tenant and target with the original `Idempotency-Key` and parameters. KiteBox returns the stored record throughout its retention window, including after termination. Changing the parameters returns 409. New executions require a `Ready` sandbox with a valid lease. During `service_unhealthy`, you can still query, cancel or stream existing executions while the lease is valid and the Runner is reachable.
 - Pass the command as an `argv` array. Processes start in `/work` by default. To use shell syntax, explicitly invoke a shell available in the image. If cancellation reaches the Runner before the start request, it records the execution ID and prevents the command from running. Cancellation and timeouts terminate the running process group. Check the final execution state for the outcome.
-- Resume a server-sent events (SSE) stream with `Last-Event-ID`. Quiet streams send keepalive comments without advancing the cursor. Each execution retains the most recent 256 KiB or 256 events, whichever limit is reached first. A `gap` event signals missing output.
+- Resume a server-sent events (SSE) stream with `Last-Event-ID`. Quiet streams send keepalive comments without advancing the cursor. Each active execution and the last 16 completed executions retain the most recent 256 KiB or 256 events, whichever limit is reached first. A `gap` event signals missing output.
 - Retrieve any required output before the Runner exits. Output lives in memory. The controller checks pending results during the last two seconds of the lease and before cleanup. If it cannot confirm a result, it records `unknown` and never replays the command automatically.
 - File paths are relative to the workspace and resolved with Go’s `os.Root`. Uploads use a temporary file in the destination directory and replace the target atomically. The upload limit is 64 MiB. A directory listing supports up to 1,000 entries. You can delete files and empty directories.
-- Each sandbox can run up to 8 process groups concurrently and accept up to 128 execution IDs over its lifetime. New executions receive the `rejected` state when a limit is reached. Each SSE stream is limited to 4 MiB/s. Control requests, file transfers, and event streams have separate concurrency limits.
+- Each sandbox can run up to 8 process groups concurrently. The default lifetime limit is 128 execution IDs. Set `execution_limit` in the profile to a value from 1 to 4096 to change it. A `rejected` execution includes a `reason` identifying which limit was reached. Each SSE stream is limited to 4 MiB/s. Control requests, file transfers, and event streams have separate concurrency limits.
 - `/healthz` checks the HTTP process. `/readyz` checks the state database. Check the individual sandbox state before running a command. The authenticated `/metrics` endpoint exposes Prometheus request counters.
 
 ## Configuration and trust boundaries
@@ -155,6 +179,7 @@ Copy [kitebox.json](kitebox.json) and pass its path with `-config`. Each tenant 
 | `listen`, `cert`, `key` | Listen address and paths to the PEM certificate and key. Non-loopback listeners require server TLS. |
 | `runner`, `docker_context` | Absolute path to the local Runner or a path relative to the startup directory. The Docker daemon must be able to mount it read-only. The current Docker context is the default. |
 | `KITEBOX_DB` | Single-host controllers use `.kitebox/state.db` by default, or `.kitebox/hosted.db` in hosted mode. Use one controller per local database. Cluster replicas share a PostgreSQL connection URL. |
+| `history_retention_days` | Top-level setting. Zero (default) keeps all history. A value of 1–36500 deletes terminated boxes, executions, idempotency and audit records after that many days. A purged key can start a new operation. |
 | `workspace_limit` | Maximum retained workspaces per tenant. Defaults to 0. When enabled, pass a `workspace` name at creation. Names are scoped to each tenant, and only one sandbox can mount a workspace at a time. |
 
 ### Hosted mode
@@ -199,6 +224,8 @@ Merge only the fields you need into a tenant's profile in [kitebox.json](kitebox
 - **Execution.** The working directory, default home and file API root share `work_dir` (default `/work`). The UID defaults to 65532 and the GID to the UID. Keep them consistent when reattaching a workspace. `tmp_mib` sizes `/tmp` (default 32 MiB). For each additional mount, specify a private memory filesystem size or an existing read-only Docker volume or PVC. Mount paths must be absolute and disjoint. Use `env` for non-secret settings only. Values appear in the profile snapshot and Runner arguments.
 - **Nested isolation.** Omit `seccomp_profile` to keep the runtime default. The optional [bubblewrap profile](deploy/bwrap.json) requires unprivileged user namespaces and compatible host security policies. Docker resolves the path from the controller's working directory. On Kubernetes, provision that relative path under each eligible node's kubelet seccomp directory. The profile permits additional system calls. Review it for your runtime before enabling it.
 
+For optional restricted HTTPS access on trusted local Docker hosts, run [deploy/proxy.sh](deploy/proxy.sh) and apply its printed `network` and `https_proxy` values to the profile. This requires an isolated, internal IPv4 bridge. The separate proxy allows CONNECT to port 443 for [listed package hosts](deploy/squid.conf). It does not inspect encrypted content. Use a separate network per trust domain because peers can communicate on the bridge. Private and synthetic DNS answers may be denied. Hosted mode stays offline. Kubernetes uses NetworkPolicy.
+
 ### Managed services and readiness
 
 Merge these fields into the sample `python` profile to start a preview server with the sandbox. `services` defines processes and probes. Only `ports` grants proxy access. Leave an internal service out of `ports` to keep it private.
@@ -232,7 +259,7 @@ The controller commits a renewal before sending a signed deadline to the Runner.
 
 Workspaces are temporary by default. Retained workspaces use Docker named volumes or Kubernetes persistent volume claims (PVCs). The `workspace_id` returned when you create or query a sandbox stays the same across reattachments. Recreating a workspace with the same name assigns a new ID. If previously used storage is missing, the sandbox terminates with `workspace_missing` and the workspace record remains available for recovery. Standard Docker named volumes lack a hard per-directory quota. Use them for trusted workloads or with separate storage quotas.
 
-After the sandbox terminates, release its workspace with `DELETE /v1/workspaces/{name}`. Send `If-Match: "<workspace_id>"`, including the double quotes. On `409 pending`, retry with the original ID. A 204 response confirms release. A missing header returns 428. A 412 response means the name now identifies a new workspace. Stop retrying in that case.
+After the sandbox terminates, release its workspace with `DELETE /v1/workspaces/{name}`. Send `If-Match: "<workspace_id>"`, including the double quotes. The controller periodically retries authorized deletions. On `409 pending`, retry with the original ID. A 204 response confirms release. A missing header returns 428. A 412 response means the name now identifies a new workspace. Stop retrying in that case.
 
 ### Upgrades and operations
 
@@ -248,6 +275,9 @@ The database stores sandbox records, execution states, idempotency digests, and 
 |---|---|
 | `make build` | Builds the controller for the host and the Runner for Linux. Set `RUNNER_ARCH=amd64` or `RUNNER_ARCH=arm64` to cross-compile the Runner. |
 | `make release` | Builds four single-host archives, both SDK packages, and SHA-256 checksums in `dist/`. Also requires uv, Node.js 22.13+, and pnpm 11. |
+| `make test-sdk` | Builds both clients and tests recovery, interactive processes, file operations and pooling against an isolated local controller. |
+| `make test-egress` | Verifies the allowlist proxy and bridge restrictions using a local test destination. |
+| `make bench` | Measures creation, first output, cancellation, renewal, cleanup and memory. Tune `KB_CONCURRENCY`, `KB_ROUNDS` and `KB_COMMANDS` for concurrent or longer sessions. |
 | `./tests/sdk.sh` | Tests commands, files, timeouts, and cleanup with both SDKs installed and a running controller. |
 | `make cluster` | Builds the Linux controller with the Kubernetes adapter and the Linux Runner. |
 | `make test` | Runs static checks and Go tests with race detection, covering SQLite, the Runner, authentication, Kubernetes resources, and certificates. |

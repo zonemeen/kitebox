@@ -132,6 +132,9 @@ func run(args []string) error {
 	defer l.Close()
 	s := grpc.NewServer(opts...)
 	r := runner.New(args[1], root, env...)
+	if err := r.ConfigureLimit(launch.ExecutionLimit); err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	if len(launch.VerifyKey) > 0 {

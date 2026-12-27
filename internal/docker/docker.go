@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zonemeen/kitebox"
 	"google.golang.org/grpc"
@@ -106,6 +107,15 @@ func (d Runtime) ensureContainer(ctx context.Context, i kitebox.Instance) (strin
 		return "", err
 	}
 	args := append([]string{}, base...)
+	if p.HTTPSProxy != "" {
+		// Pin the inspected network ID. An ordinary bridge would allow
+		// workloads to ignore the proxy and route directly to the internet.
+		out, err := d.do(ctx, "network", "inspect", "--format", `{{.Id}} {{.Driver}} {{.Internal}} {{.EnableIPv6}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}`, p.Network)
+		if err != nil || !strings.HasSuffix(out, " bridge true false isolated") {
+			return "", kitebox.ErrIsolation
+		}
+		p.Network, _, _ = strings.Cut(out, " ")
+	}
 	args = append(args, "--network="+p.Network, "--workdir="+p.WorkDir, fmt.Sprintf("--user=%d:%d", p.UID, p.GID))
 	if p.SeccompProfile != "" {
 		args = append(args, "--security-opt=seccomp="+p.SeccompProfile)
@@ -172,9 +182,23 @@ func (d Runtime) Destroy(ctx context.Context, i kitebox.Instance) error {
 	if _, err = d.do(ctx, "container", "stop", "--time=2", uid); err != nil && !errors.Is(err, kitebox.ErrGone) {
 		return err
 	}
-	_, err = d.inspect(ctx, i)
-	if errors.Is(err, kitebox.ErrGone) {
-		return nil
+	// AutoRemove is asynchronous. Give it two brief chances to finish before
+	// leaving this reservation to the next controller reconciliation.
+	for _, delay := range []time.Duration{0, 40 * time.Millisecond, 80 * time.Millisecond} {
+		if delay != 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		_, err = d.inspect(ctx, i)
+		if errors.Is(err, kitebox.ErrGone) {
+			return nil
+		}
+		if err != nil && !errors.Is(err, kitebox.ErrPending) {
+			return err
+		}
 	}
 	return kitebox.ErrPending
 }

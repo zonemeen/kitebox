@@ -58,11 +58,14 @@ func (*Empty) Descriptor() ([]byte, []int) {
 }
 
 type Lease struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ExpiresAt     int64                  `protobuf:"varint,1,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	Signature     []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ExpiresAt      int64                  `protobuf:"varint,1,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	Signature      []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
+	Version        int64                  `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
+	Paused         bool                   `protobuf:"varint,4,opt,name=paused,proto3" json:"paused,omitempty"`
+	StateSignature []byte                 `protobuf:"bytes,5,opt,name=state_signature,json=stateSignature,proto3" json:"state_signature,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Lease) Reset() {
@@ -105,6 +108,27 @@ func (x *Lease) GetExpiresAt() int64 {
 func (x *Lease) GetSignature() []byte {
 	if x != nil {
 		return x.Signature
+	}
+	return nil
+}
+
+func (x *Lease) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *Lease) GetPaused() bool {
+	if x != nil {
+		return x.Paused
+	}
+	return false
+}
+
+func (x *Lease) GetStateSignature() []byte {
+	if x != nil {
+		return x.StateSignature
 	}
 	return nil
 }
@@ -171,14 +195,17 @@ func (x *CheckResult) GetExpiresAt() int64 {
 }
 
 type Health struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CheckedAt     int64                  `protobuf:"varint,1,opt,name=checked_at,json=checkedAt,proto3" json:"checked_at,omitempty"`
-	StartupMs     *int64                 `protobuf:"varint,2,opt,name=startup_ms,json=startupMs,proto3,oneof" json:"startup_ms,omitempty"`
-	CpuUsageUsec  *uint64                `protobuf:"varint,3,opt,name=cpu_usage_usec,json=cpuUsageUsec,proto3,oneof" json:"cpu_usage_usec,omitempty"`
-	MemoryBytes   *uint64                `protobuf:"varint,4,opt,name=memory_bytes,json=memoryBytes,proto3,oneof" json:"memory_bytes,omitempty"`
-	Services      []*ServiceStatus       `protobuf:"bytes,5,rep,name=services,proto3" json:"services,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	CheckedAt           int64                  `protobuf:"varint,1,opt,name=checked_at,json=checkedAt,proto3" json:"checked_at,omitempty"`
+	StartupMs           *int64                 `protobuf:"varint,2,opt,name=startup_ms,json=startupMs,proto3,oneof" json:"startup_ms,omitempty"`
+	CpuUsageUsec        *uint64                `protobuf:"varint,3,opt,name=cpu_usage_usec,json=cpuUsageUsec,proto3,oneof" json:"cpu_usage_usec,omitempty"`
+	MemoryBytes         *uint64                `protobuf:"varint,4,opt,name=memory_bytes,json=memoryBytes,proto3,oneof" json:"memory_bytes,omitempty"`
+	Services            []*ServiceStatus       `protobuf:"bytes,5,rep,name=services,proto3" json:"services,omitempty"`
+	ExecutionLimit      uint32                 `protobuf:"varint,6,opt,name=execution_limit,json=executionLimit,proto3" json:"execution_limit,omitempty"`
+	ExecutionsRemaining *uint32                `protobuf:"varint,7,opt,name=executions_remaining,json=executionsRemaining,proto3,oneof" json:"executions_remaining,omitempty"`
+	Paused              bool                   `protobuf:"varint,8,opt,name=paused,proto3" json:"paused,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *Health) Reset() {
@@ -244,6 +271,27 @@ func (x *Health) GetServices() []*ServiceStatus {
 		return x.Services
 	}
 	return nil
+}
+
+func (x *Health) GetExecutionLimit() uint32 {
+	if x != nil {
+		return x.ExecutionLimit
+	}
+	return 0
+}
+
+func (x *Health) GetExecutionsRemaining() uint32 {
+	if x != nil && x.ExecutionsRemaining != nil {
+		return *x.ExecutionsRemaining
+	}
+	return 0
+}
+
+func (x *Health) GetPaused() bool {
+	if x != nil {
+		return x.Paused
+	}
+	return false
 }
 
 type ServiceStatus struct {
@@ -387,6 +435,11 @@ type Command struct {
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Argv          []string               `protobuf:"bytes,2,rep,name=argv,proto3" json:"argv,omitempty"`
 	Timeout       int32                  `protobuf:"varint,3,opt,name=timeout,proto3" json:"timeout,omitempty"`
+	Cwd           string                 `protobuf:"bytes,4,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	Env           map[string]string      `protobuf:"bytes,5,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Stdin         []byte                 `protobuf:"bytes,6,opt,name=stdin,proto3" json:"stdin,omitempty"`
+	Interactive   bool                   `protobuf:"varint,7,opt,name=interactive,proto3" json:"interactive,omitempty"`
+	Pty           bool                   `protobuf:"varint,8,opt,name=pty,proto3" json:"pty,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -442,18 +495,130 @@ func (x *Command) GetTimeout() int32 {
 	return 0
 }
 
+func (x *Command) GetCwd() string {
+	if x != nil {
+		return x.Cwd
+	}
+	return ""
+}
+
+func (x *Command) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *Command) GetStdin() []byte {
+	if x != nil {
+		return x.Stdin
+	}
+	return nil
+}
+
+func (x *Command) GetInteractive() bool {
+	if x != nil {
+		return x.Interactive
+	}
+	return false
+}
+
+func (x *Command) GetPty() bool {
+	if x != nil {
+		return x.Pty
+	}
+	return false
+}
+
+type WriteInput struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	Eof           bool                   `protobuf:"varint,3,opt,name=eof,proto3" json:"eof,omitempty"`
+	Rows          uint32                 `protobuf:"varint,4,opt,name=rows,proto3" json:"rows,omitempty"`
+	Cols          uint32                 `protobuf:"varint,5,opt,name=cols,proto3" json:"cols,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WriteInput) Reset() {
+	*x = WriteInput{}
+	mi := &file_internal_wire_runner_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WriteInput) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WriteInput) ProtoMessage() {}
+
+func (x *WriteInput) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_wire_runner_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WriteInput.ProtoReflect.Descriptor instead.
+func (*WriteInput) Descriptor() ([]byte, []int) {
+	return file_internal_wire_runner_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *WriteInput) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *WriteInput) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *WriteInput) GetEof() bool {
+	if x != nil {
+		return x.Eof
+	}
+	return false
+}
+
+func (x *WriteInput) GetRows() uint32 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+func (x *WriteInput) GetCols() uint32 {
+	if x != nil {
+		return x.Cols
+	}
+	return 0
+}
+
 type Result struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	State         string                 `protobuf:"bytes,2,opt,name=state,proto3" json:"state,omitempty"`
 	ExitCode      *int32                 `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3,oneof" json:"exit_code,omitempty"`
+	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Result) Reset() {
 	*x = Result{}
-	mi := &file_internal_wire_runner_proto_msgTypes[7]
+	mi := &file_internal_wire_runner_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -465,7 +630,7 @@ func (x *Result) String() string {
 func (*Result) ProtoMessage() {}
 
 func (x *Result) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_wire_runner_proto_msgTypes[7]
+	mi := &file_internal_wire_runner_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -478,7 +643,7 @@ func (x *Result) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Result.ProtoReflect.Descriptor instead.
 func (*Result) Descriptor() ([]byte, []int) {
-	return file_internal_wire_runner_proto_rawDescGZIP(), []int{7}
+	return file_internal_wire_runner_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Result) GetId() string {
@@ -502,6 +667,13 @@ func (x *Result) GetExitCode() int32 {
 	return 0
 }
 
+func (x *Result) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 type Cursor struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -513,7 +685,7 @@ type Cursor struct {
 
 func (x *Cursor) Reset() {
 	*x = Cursor{}
-	mi := &file_internal_wire_runner_proto_msgTypes[8]
+	mi := &file_internal_wire_runner_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -525,7 +697,7 @@ func (x *Cursor) String() string {
 func (*Cursor) ProtoMessage() {}
 
 func (x *Cursor) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_wire_runner_proto_msgTypes[8]
+	mi := &file_internal_wire_runner_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -538,7 +710,7 @@ func (x *Cursor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Cursor.ProtoReflect.Descriptor instead.
 func (*Cursor) Descriptor() ([]byte, []int) {
-	return file_internal_wire_runner_proto_rawDescGZIP(), []int{8}
+	return file_internal_wire_runner_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Cursor) GetId() string {
@@ -574,7 +746,7 @@ type Event struct {
 
 func (x *Event) Reset() {
 	*x = Event{}
-	mi := &file_internal_wire_runner_proto_msgTypes[9]
+	mi := &file_internal_wire_runner_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -586,7 +758,7 @@ func (x *Event) String() string {
 func (*Event) ProtoMessage() {}
 
 func (x *Event) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_wire_runner_proto_msgTypes[9]
+	mi := &file_internal_wire_runner_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -599,7 +771,7 @@ func (x *Event) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Event.ProtoReflect.Descriptor instead.
 func (*Event) Descriptor() ([]byte, []int) {
-	return file_internal_wire_runner_proto_rawDescGZIP(), []int{9}
+	return file_internal_wire_runner_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *Event) GetSeq() uint64 {
@@ -641,7 +813,7 @@ type Chunk struct {
 
 func (x *Chunk) Reset() {
 	*x = Chunk{}
-	mi := &file_internal_wire_runner_proto_msgTypes[10]
+	mi := &file_internal_wire_runner_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -653,7 +825,7 @@ func (x *Chunk) String() string {
 func (*Chunk) ProtoMessage() {}
 
 func (x *Chunk) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_wire_runner_proto_msgTypes[10]
+	mi := &file_internal_wire_runner_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -666,7 +838,7 @@ func (x *Chunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Chunk.ProtoReflect.Descriptor instead.
 func (*Chunk) Descriptor() ([]byte, []int) {
-	return file_internal_wire_runner_proto_rawDescGZIP(), []int{10}
+	return file_internal_wire_runner_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *Chunk) GetPath() string {
@@ -695,13 +867,14 @@ type Entry struct {
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Size          int64                  `protobuf:"varint,2,opt,name=size,proto3" json:"size,omitempty"`
 	Directory     bool                   `protobuf:"varint,3,opt,name=directory,proto3" json:"directory,omitempty"`
+	Special       bool                   `protobuf:"varint,4,opt,name=special,proto3" json:"special,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Entry) Reset() {
 	*x = Entry{}
-	mi := &file_internal_wire_runner_proto_msgTypes[11]
+	mi := &file_internal_wire_runner_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -713,7 +886,7 @@ func (x *Entry) String() string {
 func (*Entry) ProtoMessage() {}
 
 func (x *Entry) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_wire_runner_proto_msgTypes[11]
+	mi := &file_internal_wire_runner_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -726,7 +899,7 @@ func (x *Entry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Entry.ProtoReflect.Descriptor instead.
 func (*Entry) Descriptor() ([]byte, []int) {
-	return file_internal_wire_runner_proto_rawDescGZIP(), []int{11}
+	return file_internal_wire_runner_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Entry) GetName() string {
@@ -750,6 +923,13 @@ func (x *Entry) GetDirectory() bool {
 	return false
 }
 
+func (x *Entry) GetSpecial() bool {
+	if x != nil {
+		return x.Special
+	}
+	return false
+}
+
 type Listing struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Entries       []*Entry               `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
@@ -759,7 +939,7 @@ type Listing struct {
 
 func (x *Listing) Reset() {
 	*x = Listing{}
-	mi := &file_internal_wire_runner_proto_msgTypes[12]
+	mi := &file_internal_wire_runner_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -771,7 +951,7 @@ func (x *Listing) String() string {
 func (*Listing) ProtoMessage() {}
 
 func (x *Listing) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_wire_runner_proto_msgTypes[12]
+	mi := &file_internal_wire_runner_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -784,7 +964,7 @@ func (x *Listing) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Listing.ProtoReflect.Descriptor instead.
 func (*Listing) Descriptor() ([]byte, []int) {
-	return file_internal_wire_runner_proto_rawDescGZIP(), []int{12}
+	return file_internal_wire_runner_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *Listing) GetEntries() []*Entry {
@@ -800,16 +980,19 @@ const file_internal_wire_runner_proto_rawDesc = "" +
 	"\n" +
 	"\x1ainternal/wire/runner.proto\x12\n" +
 	"kitebox.v1\"\a\n" +
-	"\x05Empty\"D\n" +
+	"\x05Empty\"\x9f\x01\n" +
 	"\x05Lease\x12\x1d\n" +
 	"\n" +
 	"expires_at\x18\x01 \x01(\x03R\texpiresAt\x12\x1c\n" +
-	"\tsignature\x18\x02 \x01(\fR\tsignature\"h\n" +
+	"\tsignature\x18\x02 \x01(\fR\tsignature\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\x03R\aversion\x12\x16\n" +
+	"\x06paused\x18\x04 \x01(\bR\x06paused\x12'\n" +
+	"\x0fstate_signature\x18\x05 \x01(\fR\x0estateSignature\"h\n" +
 	"\vCheckResult\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12*\n" +
 	"\x06health\x18\x02 \x01(\v2\x12.kitebox.v1.HealthR\x06health\x12\x1d\n" +
 	"\n" +
-	"expires_at\x18\x03 \x01(\x03R\texpiresAt\"\x88\x02\n" +
+	"expires_at\x18\x03 \x01(\x03R\texpiresAt\"\x9a\x03\n" +
 	"\x06Health\x12\x1d\n" +
 	"\n" +
 	"checked_at\x18\x01 \x01(\x03R\tcheckedAt\x12\"\n" +
@@ -817,10 +1000,14 @@ const file_internal_wire_runner_proto_rawDesc = "" +
 	"startup_ms\x18\x02 \x01(\x03H\x00R\tstartupMs\x88\x01\x01\x12)\n" +
 	"\x0ecpu_usage_usec\x18\x03 \x01(\x04H\x01R\fcpuUsageUsec\x88\x01\x01\x12&\n" +
 	"\fmemory_bytes\x18\x04 \x01(\x04H\x02R\vmemoryBytes\x88\x01\x01\x125\n" +
-	"\bservices\x18\x05 \x03(\v2\x19.kitebox.v1.ServiceStatusR\bservicesB\r\n" +
+	"\bservices\x18\x05 \x03(\v2\x19.kitebox.v1.ServiceStatusR\bservices\x12'\n" +
+	"\x0fexecution_limit\x18\x06 \x01(\rR\x0eexecutionLimit\x126\n" +
+	"\x14executions_remaining\x18\a \x01(\rH\x03R\x13executionsRemaining\x88\x01\x01\x12\x16\n" +
+	"\x06paused\x18\b \x01(\bR\x06pausedB\r\n" +
 	"\v_startup_msB\x11\n" +
 	"\x0f_cpu_usage_usecB\x0f\n" +
-	"\r_memory_bytes\"\xa0\x02\n" +
+	"\r_memory_bytesB\x17\n" +
+	"\x15_executions_remaining\"\xa0\x02\n" +
 	"\rServiceStatus\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05state\x18\x02 \x01(\tR\x05state\x12\x16\n" +
@@ -836,15 +1023,31 @@ const file_internal_wire_runner_proto_rawDesc = "" +
 	"\n" +
 	"_rss_bytes\"\x15\n" +
 	"\x03Key\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"G\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"\x8b\x02\n" +
 	"\aCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04argv\x18\x02 \x03(\tR\x04argv\x12\x18\n" +
-	"\atimeout\x18\x03 \x01(\x05R\atimeout\"^\n" +
+	"\atimeout\x18\x03 \x01(\x05R\atimeout\x12\x10\n" +
+	"\x03cwd\x18\x04 \x01(\tR\x03cwd\x12.\n" +
+	"\x03env\x18\x05 \x03(\v2\x1c.kitebox.v1.Command.EnvEntryR\x03env\x12\x14\n" +
+	"\x05stdin\x18\x06 \x01(\fR\x05stdin\x12 \n" +
+	"\vinteractive\x18\a \x01(\bR\vinteractive\x12\x10\n" +
+	"\x03pty\x18\b \x01(\bR\x03pty\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"j\n" +
+	"\n" +
+	"WriteInput\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\x12\x10\n" +
+	"\x03eof\x18\x03 \x01(\bR\x03eof\x12\x12\n" +
+	"\x04rows\x18\x04 \x01(\rR\x04rows\x12\x12\n" +
+	"\x04cols\x18\x05 \x01(\rR\x04cols\"v\n" +
 	"\x06Result\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05state\x18\x02 \x01(\tR\x05state\x12 \n" +
-	"\texit_code\x18\x03 \x01(\x05H\x00R\bexitCode\x88\x01\x01B\f\n" +
+	"\texit_code\x18\x03 \x01(\x05H\x00R\bexitCode\x88\x01\x01\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reasonB\f\n" +
 	"\n" +
 	"_exit_code\"L\n" +
 	"\x06Cursor\x12\x0e\n" +
@@ -859,18 +1062,20 @@ const file_internal_wire_runner_proto_rawDesc = "" +
 	"\x05Chunk\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04data\x12\x12\n" +
-	"\x04port\x18\x03 \x01(\rR\x04port\"M\n" +
+	"\x04port\x18\x03 \x01(\rR\x04port\"g\n" +
 	"\x05Entry\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x03R\x04size\x12\x1c\n" +
-	"\tdirectory\x18\x03 \x01(\bR\tdirectory\"6\n" +
+	"\tdirectory\x18\x03 \x01(\bR\tdirectory\x12\x18\n" +
+	"\aspecial\x18\x04 \x01(\bR\aspecial\"6\n" +
 	"\aListing\x12+\n" +
-	"\aentries\x18\x01 \x03(\v2\x11.kitebox.v1.EntryR\aentries2\xed\x03\n" +
+	"\aentries\x18\x01 \x03(\v2\x11.kitebox.v1.EntryR\aentries2\xa1\x04\n" +
 	"\x06Runner\x123\n" +
 	"\x05Check\x12\x11.kitebox.v1.Lease\x1a\x17.kitebox.v1.CheckResult\x120\n" +
 	"\x05Start\x12\x13.kitebox.v1.Command\x1a\x12.kitebox.v1.Result\x12-\n" +
 	"\x06Status\x12\x0f.kitebox.v1.Key\x1a\x12.kitebox.v1.Result\x12-\n" +
-	"\x06Cancel\x12\x0f.kitebox.v1.Key\x1a\x12.kitebox.v1.Result\x121\n" +
+	"\x06Cancel\x12\x0f.kitebox.v1.Key\x1a\x12.kitebox.v1.Result\x122\n" +
+	"\x05Input\x12\x16.kitebox.v1.WriteInput\x1a\x11.kitebox.v1.Empty\x121\n" +
 	"\x06Follow\x12\x12.kitebox.v1.Cursor\x1a\x11.kitebox.v1.Event0\x01\x12,\n" +
 	"\x04Read\x12\x0f.kitebox.v1.Key\x1a\x11.kitebox.v1.Chunk0\x01\x12/\n" +
 	"\x05Write\x12\x11.kitebox.v1.Chunk\x1a\x11.kitebox.v1.Empty(\x01\x12,\n" +
@@ -890,7 +1095,7 @@ func file_internal_wire_runner_proto_rawDescGZIP() []byte {
 	return file_internal_wire_runner_proto_rawDescData
 }
 
-var file_internal_wire_runner_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_internal_wire_runner_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_internal_wire_runner_proto_goTypes = []any{
 	(*Empty)(nil),         // 0: kitebox.v1.Empty
 	(*Lease)(nil),         // 1: kitebox.v1.Lease
@@ -899,43 +1104,48 @@ var file_internal_wire_runner_proto_goTypes = []any{
 	(*ServiceStatus)(nil), // 4: kitebox.v1.ServiceStatus
 	(*Key)(nil),           // 5: kitebox.v1.Key
 	(*Command)(nil),       // 6: kitebox.v1.Command
-	(*Result)(nil),        // 7: kitebox.v1.Result
-	(*Cursor)(nil),        // 8: kitebox.v1.Cursor
-	(*Event)(nil),         // 9: kitebox.v1.Event
-	(*Chunk)(nil),         // 10: kitebox.v1.Chunk
-	(*Entry)(nil),         // 11: kitebox.v1.Entry
-	(*Listing)(nil),       // 12: kitebox.v1.Listing
+	(*WriteInput)(nil),    // 7: kitebox.v1.WriteInput
+	(*Result)(nil),        // 8: kitebox.v1.Result
+	(*Cursor)(nil),        // 9: kitebox.v1.Cursor
+	(*Event)(nil),         // 10: kitebox.v1.Event
+	(*Chunk)(nil),         // 11: kitebox.v1.Chunk
+	(*Entry)(nil),         // 12: kitebox.v1.Entry
+	(*Listing)(nil),       // 13: kitebox.v1.Listing
+	nil,                   // 14: kitebox.v1.Command.EnvEntry
 }
 var file_internal_wire_runner_proto_depIdxs = []int32{
 	3,  // 0: kitebox.v1.CheckResult.health:type_name -> kitebox.v1.Health
 	4,  // 1: kitebox.v1.Health.services:type_name -> kitebox.v1.ServiceStatus
-	7,  // 2: kitebox.v1.Event.result:type_name -> kitebox.v1.Result
-	11, // 3: kitebox.v1.Listing.entries:type_name -> kitebox.v1.Entry
-	1,  // 4: kitebox.v1.Runner.Check:input_type -> kitebox.v1.Lease
-	6,  // 5: kitebox.v1.Runner.Start:input_type -> kitebox.v1.Command
-	5,  // 6: kitebox.v1.Runner.Status:input_type -> kitebox.v1.Key
-	5,  // 7: kitebox.v1.Runner.Cancel:input_type -> kitebox.v1.Key
-	8,  // 8: kitebox.v1.Runner.Follow:input_type -> kitebox.v1.Cursor
-	5,  // 9: kitebox.v1.Runner.Read:input_type -> kitebox.v1.Key
-	10, // 10: kitebox.v1.Runner.Write:input_type -> kitebox.v1.Chunk
-	5,  // 11: kitebox.v1.Runner.List:input_type -> kitebox.v1.Key
-	5,  // 12: kitebox.v1.Runner.Remove:input_type -> kitebox.v1.Key
-	10, // 13: kitebox.v1.Runner.Port:input_type -> kitebox.v1.Chunk
-	2,  // 14: kitebox.v1.Runner.Check:output_type -> kitebox.v1.CheckResult
-	7,  // 15: kitebox.v1.Runner.Start:output_type -> kitebox.v1.Result
-	7,  // 16: kitebox.v1.Runner.Status:output_type -> kitebox.v1.Result
-	7,  // 17: kitebox.v1.Runner.Cancel:output_type -> kitebox.v1.Result
-	9,  // 18: kitebox.v1.Runner.Follow:output_type -> kitebox.v1.Event
-	10, // 19: kitebox.v1.Runner.Read:output_type -> kitebox.v1.Chunk
-	0,  // 20: kitebox.v1.Runner.Write:output_type -> kitebox.v1.Empty
-	12, // 21: kitebox.v1.Runner.List:output_type -> kitebox.v1.Listing
-	0,  // 22: kitebox.v1.Runner.Remove:output_type -> kitebox.v1.Empty
-	10, // 23: kitebox.v1.Runner.Port:output_type -> kitebox.v1.Chunk
-	14, // [14:24] is the sub-list for method output_type
-	4,  // [4:14] is the sub-list for method input_type
-	4,  // [4:4] is the sub-list for extension type_name
-	4,  // [4:4] is the sub-list for extension extendee
-	0,  // [0:4] is the sub-list for field type_name
+	14, // 2: kitebox.v1.Command.env:type_name -> kitebox.v1.Command.EnvEntry
+	8,  // 3: kitebox.v1.Event.result:type_name -> kitebox.v1.Result
+	12, // 4: kitebox.v1.Listing.entries:type_name -> kitebox.v1.Entry
+	1,  // 5: kitebox.v1.Runner.Check:input_type -> kitebox.v1.Lease
+	6,  // 6: kitebox.v1.Runner.Start:input_type -> kitebox.v1.Command
+	5,  // 7: kitebox.v1.Runner.Status:input_type -> kitebox.v1.Key
+	5,  // 8: kitebox.v1.Runner.Cancel:input_type -> kitebox.v1.Key
+	7,  // 9: kitebox.v1.Runner.Input:input_type -> kitebox.v1.WriteInput
+	9,  // 10: kitebox.v1.Runner.Follow:input_type -> kitebox.v1.Cursor
+	5,  // 11: kitebox.v1.Runner.Read:input_type -> kitebox.v1.Key
+	11, // 12: kitebox.v1.Runner.Write:input_type -> kitebox.v1.Chunk
+	5,  // 13: kitebox.v1.Runner.List:input_type -> kitebox.v1.Key
+	5,  // 14: kitebox.v1.Runner.Remove:input_type -> kitebox.v1.Key
+	11, // 15: kitebox.v1.Runner.Port:input_type -> kitebox.v1.Chunk
+	2,  // 16: kitebox.v1.Runner.Check:output_type -> kitebox.v1.CheckResult
+	8,  // 17: kitebox.v1.Runner.Start:output_type -> kitebox.v1.Result
+	8,  // 18: kitebox.v1.Runner.Status:output_type -> kitebox.v1.Result
+	8,  // 19: kitebox.v1.Runner.Cancel:output_type -> kitebox.v1.Result
+	0,  // 20: kitebox.v1.Runner.Input:output_type -> kitebox.v1.Empty
+	10, // 21: kitebox.v1.Runner.Follow:output_type -> kitebox.v1.Event
+	11, // 22: kitebox.v1.Runner.Read:output_type -> kitebox.v1.Chunk
+	0,  // 23: kitebox.v1.Runner.Write:output_type -> kitebox.v1.Empty
+	13, // 24: kitebox.v1.Runner.List:output_type -> kitebox.v1.Listing
+	0,  // 25: kitebox.v1.Runner.Remove:output_type -> kitebox.v1.Empty
+	11, // 26: kitebox.v1.Runner.Port:output_type -> kitebox.v1.Chunk
+	16, // [16:27] is the sub-list for method output_type
+	5,  // [5:16] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_internal_wire_runner_proto_init() }
@@ -945,14 +1155,14 @@ func file_internal_wire_runner_proto_init() {
 	}
 	file_internal_wire_runner_proto_msgTypes[3].OneofWrappers = []any{}
 	file_internal_wire_runner_proto_msgTypes[4].OneofWrappers = []any{}
-	file_internal_wire_runner_proto_msgTypes[7].OneofWrappers = []any{}
+	file_internal_wire_runner_proto_msgTypes[8].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_wire_runner_proto_rawDesc), len(file_internal_wire_runner_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

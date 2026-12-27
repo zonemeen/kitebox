@@ -26,17 +26,18 @@ import (
 )
 
 type config struct {
-	Hosted        bool   `json:"hosted"`
-	Listen        string `json:"listen"`
-	Runner        string `json:"runner"`
-	DockerContext string `json:"docker_context"`
-	Namespace     string `json:"namespace"`
-	RunnerClaim   string `json:"runner_claim"`
-	StorageClass  string `json:"storage_class"`
-	Cert          string `json:"cert"`
-	Key           string `json:"key"`
-	ClientCA      string `json:"client_ca"`
-	Tenants       []struct {
+	HistoryRetentionDays int    `json:"history_retention_days"`
+	Hosted               bool   `json:"hosted"`
+	Listen               string `json:"listen"`
+	Runner               string `json:"runner"`
+	DockerContext        string `json:"docker_context"`
+	Namespace            string `json:"namespace"`
+	RunnerClaim          string `json:"runner_claim"`
+	StorageClass         string `json:"storage_class"`
+	Cert                 string `json:"cert"`
+	Key                  string `json:"key"`
+	ClientCA             string `json:"client_ca"`
+	Tenants              []struct {
 		kitebox.Tenant
 		TokenEnv string `json:"token_env"`
 		Identity string `json:"identity"`
@@ -44,6 +45,9 @@ type config struct {
 }
 
 func (c config) auth() (kitebox.Authenticate, error) {
+	if c.HistoryRetentionDays < 0 || c.HistoryRetentionDays > 36500 {
+		return nil, errors.New("history_retention_days must be 0–36500")
+	}
 	keys := map[[32]byte]kitebox.Tenant{}
 	identities := map[string]kitebox.Tenant{}
 	seen := map[string]bool{}
@@ -70,6 +74,13 @@ func (c config) auth() (kitebox.Authenticate, error) {
 		}
 		if c.Namespace != "" && entry.WorkspaceLimit > 0 && c.StorageClass == "" {
 			return nil, errors.New("cluster workspaces require storage_class")
+		}
+		if c.Namespace != "" {
+			for _, p := range entry.Profiles {
+				if p.HTTPSProxy != "" {
+					return nil, errors.New("https_proxy requires a local Docker internal network")
+				}
+			}
 		}
 		if entry.Identity != "" {
 			if c.ClientCA == "" || entry.TokenEnv != "" || identities[entry.Identity].Name != "" {
@@ -208,6 +219,7 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	manager := kitebox.New(db, rt)
+	manager.HistoryRetention = time.Duration(c.HistoryRetentionDays) * 24 * time.Hour
 	srv.Handler = manager.Handler(auth)
 	done := make(chan struct{})
 	go func() { defer close(done); manager.Run(ctx) }()

@@ -4,10 +4,14 @@ import "strconv"
 
 // Launch is immutable for one instance. Only the verification key enters the sandbox.
 type Launch struct {
-	Services  []Service
-	ExpiresAt int64
-	VerifyKey []byte
+	Services       []Service
+	ExpiresAt      int64
+	VerifyKey      []byte
+	ExecutionLimit int
 }
+
+const DefaultExecutionLimit = 128
+const MaxExecutionLimit = 4096
 
 func LeaseMessage(id string, expires int64) []byte {
 	return []byte(id + "." + strconv.FormatInt(expires, 10))

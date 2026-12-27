@@ -7,6 +7,7 @@ service Runner {
   rpc Start(Command) returns (Result);
   rpc Status(Key) returns (Result);
   rpc Cancel(Key) returns (Result);
+  rpc Input(WriteInput) returns (Empty);
   rpc Follow(Cursor) returns (stream Event);
   rpc Read(Key) returns (stream Chunk);
   rpc Write(stream Chunk) returns (Empty);
@@ -20,6 +21,9 @@ message Empty {}
 message Lease {
   int64 expires_at = 1;
   bytes signature = 2;
+  int64 version = 3;
+  bool paused = 4;
+  bytes state_signature = 5;
 }
 // The first field preserves the identity check with older Runners.
 message CheckResult {
@@ -33,6 +37,9 @@ message Health {
   optional uint64 cpu_usage_usec = 3;
   optional uint64 memory_bytes = 4;
   repeated ServiceStatus services = 5;
+  uint32 execution_limit = 6;
+  optional uint32 executions_remaining = 7;
+  bool paused = 8;
 }
 message ServiceStatus {
   string name = 1;
@@ -48,11 +55,24 @@ message Command {
   string id = 1;
   repeated string argv = 2;
   int32 timeout = 3;
+  string cwd = 4;
+  map<string,string> env = 5;
+  bytes stdin = 6;
+  bool interactive = 7;
+  bool pty = 8;
+}
+message WriteInput {
+  string id = 1;
+  bytes data = 2;
+  bool eof = 3;
+  uint32 rows = 4;
+  uint32 cols = 5;
 }
 message Result {
   string id = 1;
   string state = 2;
   optional int32 exit_code = 3;
+  string reason = 4;
 }
 message Cursor {
   string id = 1;
@@ -74,5 +94,6 @@ message Entry {
   string name = 1;
   int64 size = 2;
   bool directory = 3;
+  bool special = 4;
 }
 message Listing { repeated Entry entries = 1; }

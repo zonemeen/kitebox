@@ -138,6 +138,28 @@ func (m *Manager) Handler(auth Authenticate) http.Handler {
 		return reply(w, 200, items)
 	})
 	const box = "/v1/sandboxes/{box}"
+	for _, op := range []string{"pause", "resume"} {
+		route("POST "+box+"/"+op, control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
+			var req struct {
+				Version int64 `json:"version"`
+			}
+			if err := decode(w, r, &req); err != nil {
+				return err
+			}
+			b, err := m.SetPaused(r.Context(), t.Name, r.PathValue("box"), op == "pause", req.Version)
+			if err != nil {
+				return err
+			}
+			return reply(w, 200, b)
+		})
+	}
+	route("GET "+box+"/budget", control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
+		h, err := m.Budget(r.Context(), t.Name, r.PathValue("box"))
+		if err != nil {
+			return err
+		}
+		return reply(w, 200, map[string]uint32{"execution_limit": h.ExecutionLimit, "executions_remaining": h.GetExecutionsRemaining()})
+	})
 	route("GET "+box, control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
 		b, err := m.Get(r.Context(), t.Name, r.PathValue("box"))
 		if err != nil {
@@ -189,6 +211,17 @@ func (m *Manager) Handler(auth Authenticate) http.Handler {
 		return reply(w, 202, x)
 	})
 	const run = box + "/executions/{run}"
+	route("POST "+run+"/input", control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
+		var in wire.WriteInput
+		if err := decode(w, r, &in); err != nil {
+			return err
+		}
+		if in.Id != "" {
+			return ErrInvalid
+		}
+		in.Id = r.PathValue("run")
+		return m.Input(r.Context(), t.Name, r.PathValue("box"), &in)
+	})
 	for _, method := range []string{"GET", "DELETE"} {
 		route(method+" "+run, control, func(w http.ResponseWriter, r *http.Request, t Tenant) error {
 			x, err := m.Execution(r.Context(), t.Name, r.PathValue("box"), r.PathValue("run"), method == "DELETE")
@@ -380,7 +413,7 @@ func httpError(err error) (int, string) {
 		return 400, "invalid_request"
 	case errors.Is(err, ErrMissing) || code == codes.NotFound:
 		return 404, "not_found"
-	case errors.Is(err, ErrConflict) || code == codes.AlreadyExists:
+	case errors.Is(err, ErrConflict) || code == codes.AlreadyExists || code == codes.FailedPrecondition:
 		return 409, "conflict"
 	case errors.Is(err, ErrWorkspaceChanged):
 		return http.StatusPreconditionFailed, "workspace_changed"

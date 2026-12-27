@@ -36,6 +36,7 @@ var (
 const (
 	Provisioning = "Provisioning"
 	Ready        = "Ready"
+	Paused       = "Paused"
 	Unavailable  = "Unavailable"
 	Terminating  = "Terminating"
 	Terminated   = "Terminated"
@@ -98,6 +99,8 @@ type Sandbox struct {
 type Instance struct {
 	ID, UID, Volume string
 	Expires         int64
+	version         int64
+	paused          bool
 	leaseKey        string
 	CreateVolume    bool // Only allowed before the first successful attachment.
 	Profile         Profile
@@ -113,14 +116,16 @@ type Runtime interface {
 }
 
 type Manager struct {
-	db      *sql.DB
-	rt      Runtime
-	wake    chan struct{}
-	work    chan struct{}
-	cleanup chan struct{}
-	workers sync.WaitGroup
-	mu      sync.Mutex
-	conns   map[string]*grpc.ClientConn
+	// HistoryRetention applies only to terminated boxes. Zero keeps history.
+	HistoryRetention time.Duration
+	db               *sql.DB
+	rt               Runtime
+	wake             chan struct{}
+	work             chan struct{}
+	cleanup          chan struct{}
+	workers          sync.WaitGroup
+	mu               sync.Mutex
+	conns            map[string]*grpc.ClientConn
 }
 
 func New(db *sql.DB, rt Runtime) *Manager {
@@ -190,6 +195,13 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-tick.C:
 		case <-prune.C:
 			m.prune(ctx)
+			m.workers.Go(func() {
+				c, stop := context.WithTimeout(ctx, 30*time.Second)
+				defer stop()
+				if err := m.maintain(c); err != nil && ctx.Err() == nil {
+					slog.Warn("maintenance", "error", err)
+				}
+			})
 		case <-m.wake:
 		}
 	}
@@ -198,7 +210,7 @@ func (m *Manager) Run(ctx context.Context) {
 func (m *Manager) reconcile(ctx context.Context) error {
 	now := time.Now().Unix()
 	_, err := m.db.ExecContext(ctx, `UPDATE boxes SET state='Terminating', reason='expired', version=version+1, due=0
-	WHERE expires<=$1 AND state IN ('Ready','Provisioning','Unavailable')`, now)
+	WHERE expires<=$1 AND state IN ('Ready','Paused','Provisioning','Unavailable')`, now)
 	if err != nil {
 		return err
 	}
@@ -247,6 +259,29 @@ func (m *Manager) dispatch(ctx context.Context, now int64, terminating bool, slo
 	return nil
 }
 
+// An unhealthy application can still have a responsive Runner. Reinspect the
+// runtime only while provisioning or when reconnecting to a missing Runner.
+func (m *Manager) probe(ctx context.Context, b *record) (*wire.CheckResult, error) {
+	inspect := b.State == Provisioning || b.State == Unavailable || b.State == Paused && b.Reason == "runner_unavailable"
+	if !inspect || b.Reason == "service_starting" || b.Reason == serviceUnhealthy {
+		return m.check(ctx, b.instance)
+	}
+	i := &b.instance
+	if i.Volume != "" && i.UID == "" {
+		if err := m.db.QueryRowContext(ctx, "SELECT NOT initialized FROM workspaces WHERE volume=$1 AND owner=$2", i.Volume, b.ID).Scan(&i.CreateVolume); err != nil {
+			return nil, err
+		}
+	}
+	uid, err := m.rt.Ensure(ctx, *i)
+	if uid != "" {
+		i.UID = uid
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m.check(ctx, *i)
+}
+
 func (m *Manager) step(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -273,24 +308,9 @@ func (m *Manager) step(ctx context.Context, id string) error {
 			state = Terminated
 		}
 	} else {
-		if (state == Provisioning || state == Unavailable) && reason != "service_starting" && reason != serviceUnhealthy {
-			if b.instance.Volume != "" && b.instance.UID == "" {
-				err = m.db.QueryRowContext(ctx, "SELECT NOT initialized FROM workspaces WHERE volume=$1 AND owner=$2", b.instance.Volume, id).Scan(&b.instance.CreateVolume)
-				if err != nil {
-					return err
-				}
-			}
-			var uid string
-			uid, err = m.rt.Ensure(ctx, b.instance)
-			if uid != "" {
-				b.instance.UID = uid
-			}
-		}
 		const finalSeconds = 2
 		var resp *wire.CheckResult
-		if err == nil {
-			resp, err = m.check(ctx, b.instance)
-		}
+		resp, err = m.probe(ctx, &b)
 		switch {
 		case err == nil:
 			last := b.Health.GetCheckedAt()
@@ -313,7 +333,7 @@ func (m *Manager) step(ctx context.Context, id string) error {
 		case state == Provisioning && errors.Is(err, ErrPending):
 			reason = ""
 		default:
-			if state != Provisioning {
+			if state != Provisioning && state != Paused {
 				state = Unavailable
 			}
 			reason = "runner_unavailable"
@@ -321,14 +341,20 @@ func (m *Manager) step(ctx context.Context, id string) error {
 		}
 		if left := b.Expires - time.Now().Unix(); left <= 0 {
 			state, reason, delay = Terminating, "expired", 0
-		} else if state == Ready {
+		} else if state == Ready || state == Paused {
 			delay = min(delay, max(1, left-finalSeconds))
 		}
 	}
 	if err != nil && !errors.Is(err, ErrPending) && !errors.Is(err, ErrGone) {
 		slog.Warn("runtime operation pending", "id", id, "state", state, "error", err)
 	}
-	return m.finish(b, state, reason, delay)
+	if err := m.finish(b, state, reason, delay); err != nil {
+		return err
+	}
+	if delay == 0 {
+		m.signal()
+	}
+	return nil
 }
 
 // Another replica may have deleted a sandbox for which we still hold a stream.

@@ -125,7 +125,7 @@ func (s *Server) List(_ context.Context, r *wire.Key) (*wire.Listing, error) {
 	}
 	out := &wire.Listing{}
 	for _, fi := range files {
-		out.Entries = append(out.Entries, &wire.Entry{Name: fi.Name(), Size: fi.Size(), Directory: fi.IsDir()})
+		out.Entries = append(out.Entries, &wire.Entry{Name: fi.Name(), Size: fi.Size(), Directory: fi.IsDir(), Special: !fi.IsDir() && !fi.Mode().IsRegular()})
 	}
 	return out, nil
 }

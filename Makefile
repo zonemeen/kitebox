@@ -1,4 +1,4 @@
-.PHONY: build runner cluster release test test-docker test-hosted test-cluster
+.PHONY: build runner cluster release test test-docker test-hosted test-cluster test-sdk test-egress bench
 
 GOFLAGS_BUILD = -trimpath -ldflags="-s -w"
 RUNNER_ARCH ?= $(shell go env GOARCH)
@@ -32,7 +32,19 @@ test:
 	go test -race -tags kubernetes ./...
 
 test-docker: runner
-	KITEBOX_TEST_DOCKER=1 go test -count=1 -run '^TestDocker$$' .
+	KITEBOX_TEST_DOCKER=1 KITEBOX_TEST_RUNNER="$(BIN)/kitebox-runner" go test -count=1 -run '^TestDocker$$' .
+
+test-sdk: build
+	pnpm --dir sdk/typescript install --frozen-lockfile
+	pnpm --dir sdk/typescript run build
+	KITEBOX_BIN="$(BIN)" python3 tests/local.py
+
+test-egress: build
+	KITEBOX_BIN="$(BIN)" ./tests/egress.sh
+
+bench: build
+	go test -run '^$$' -bench . -benchmem .
+	KITEBOX_BIN="$(BIN)" python3 tests/local.py bench
 
 test-hosted: build
 	PYTHONPATH=sdk/python python3 tests/hosted.py

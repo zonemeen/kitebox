@@ -17,7 +17,9 @@ func (s *Server) Check(_ context.Context, req *wire.Lease) (*wire.CheckResult, e
 	if err != nil {
 		return nil, err
 	}
-	h := &wire.Health{}
+	s.mu.Lock()
+	h := &wire.Health{ExecutionLimit: uint32(s.limit), ExecutionsRemaining: proto.Uint32(uint32(s.limit - len(s.jobs))), Paused: s.paused}
+	s.mu.Unlock()
 	if data, err := os.ReadFile("/sys/fs/cgroup/memory.current"); err == nil {
 		h.MemoryBytes = number(strings.TrimSpace(string(data)))
 	}

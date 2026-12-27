@@ -22,7 +22,7 @@ func TestDocker(t *testing.T) {
 	if os.Getenv("KITEBOX_TEST_DOCKER") != "1" {
 		t.Skip("run make test-docker")
 	}
-	runner, err := filepath.Abs("bin/kitebox-runner")
+	runner, err := filepath.Abs(runnerPath())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,4 +348,11 @@ http.server.HTTPServer(('127.0.0.1',4500), Handler).serve_forever()`}}}
 	if wait(ephemeral, kitebox.Terminated).Reason != "expired" {
 		t.Fatal("not expired")
 	}
+}
+
+func runnerPath() string {
+	if path := os.Getenv("KITEBOX_TEST_RUNNER"); path != "" {
+		return path
+	}
+	return "bin/kitebox-runner"
 }

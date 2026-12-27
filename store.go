@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS boxes (
  UNIQUE(tenant,idem)
 );
 CREATE INDEX IF NOT EXISTS boxes_due ON boxes (due) WHERE state<>'Terminated';
-CREATE INDEX IF NOT EXISTS boxes_expiration ON boxes(expires) WHERE state IN ('Ready','Provisioning','Unavailable');
+CREATE INDEX IF NOT EXISTS boxes_expiration_live ON boxes(expires) WHERE state IN ('Ready','Paused','Provisioning','Unavailable');
 CREATE INDEX IF NOT EXISTS boxes_owner ON boxes(tenant,created,id);
 CREATE INDEX IF NOT EXISTS boxes_active_tenant ON boxes(tenant) WHERE state<>'Terminated';
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -108,6 +108,22 @@ func initSchema(db *sql.DB, pg bool) error {
 			return err
 		}
 	}
+	if !slices.Contains(columns, "terminated_at") {
+		_, err = tx.Exec(`ALTER TABLE boxes ADD COLUMN terminated_at BIGINT NOT NULL DEFAULT 0;
+		ALTER TABLE runs ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+		ALTER TABLE workspaces ADD COLUMN retry_at BIGINT NOT NULL DEFAULT 0;
+		CREATE INDEX IF NOT EXISTS audit_object ON audit (object_id);
+		CREATE INDEX IF NOT EXISTS boxes_history ON boxes (terminated_at) WHERE state='Terminated';
+		CREATE INDEX IF NOT EXISTS workspace_retry ON workspaces (retry_at) WHERE owner='deleting';
+		DROP INDEX IF EXISTS boxes_expiration;`)
+		if err != nil {
+			return err
+		}
+		// Start the retention window at migration for pre-existing history.
+		if _, err = tx.Exec("UPDATE boxes SET terminated_at=$1 WHERE state='Terminated'", time.Now().Unix()); err != nil {
+			return err
+		}
+	}
 	// Older controllers only recorded the first attachment after service readiness.
 	if _, err = tx.Exec(`UPDATE workspaces SET initialized=TRUE WHERE NOT initialized
 	AND EXISTS (SELECT 1 FROM boxes WHERE boxes.tenant=workspaces.tenant AND boxes.volume=workspaces.volume AND uid<>'')`); err != nil {
@@ -140,6 +156,7 @@ func scan(r row) (record, error) {
 		return b, err
 	}
 	b.instance.Expires = b.Expires
+	b.instance.version, b.instance.paused = b.Version, b.State == Paused
 	b.instance.ID = b.ID
 	b.instance.Volume = b.WorkspaceID
 	err = json.Unmarshal([]byte(raw), &b.instance.Profile)
@@ -165,7 +182,7 @@ func (m *Manager) runInsert() string {
 	return `INSERT INTO runs(id,box,idem,digest,state,created)
 	SELECT $1,id,$3,$4,'dispatching',$5 FROM boxes
 	WHERE id=$2 AND tenant=$6 AND state='Ready' AND expires>$5` + m.forUpdate() + `
-	ON CONFLICT(box,idem) DO UPDATE SET idem=excluded.idem RETURNING id,digest,state,code`
+	ON CONFLICT(box,idem) DO UPDATE SET idem=excluded.idem RETURNING id,digest,state,code,reason`
 }
 
 // The caller holds the tenant admission lock. Charge the original snapshots
@@ -313,7 +330,7 @@ func (m *Manager) Renew(ctx context.Context, tenant, id string, expires, version
 		return Sandbox{}, err
 	}
 	// A lock wait can outlast the lease, even for a no-op request.
-	if b.State != Ready || b.Version != version || b.Expires <= time.Now().Unix() {
+	if (b.State != Ready && b.State != Paused) || b.Version != version || b.Expires <= time.Now().Unix() {
 		return Sandbox{}, ErrConflict
 	}
 	if expires > b.Created+int64(MaxLife.Seconds()) || expires < b.Expires {
@@ -328,6 +345,7 @@ func (m *Manager) Renew(ctx context.Context, tenant, id string, expires, version
 		}
 		b.Expires, b.instance.Expires = expires, expires
 		b.Version++
+		b.instance.version = b.Version
 	}
 	if err = tx.Commit(); err != nil {
 		return Sandbox{}, err
@@ -383,8 +401,12 @@ func (m *Manager) finish(b record, state, reason string, delay int64) error {
 	if err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE boxes SET state=$1,reason=$2,uid=$3,version=$4,due=$5,health=$9,claimed=0,claim_token=''
-	WHERE id=$6 AND version=$7 AND claim_token=$8`, state, reason, b.instance.UID, next, time.Now().Unix()+delay, b.ID, b.Version, b.claimToken, string(health))
+	var ended int64
+	if state == Terminated {
+		ended = time.Now().Unix()
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE boxes SET state=$1,reason=$2,uid=$3,version=$4,due=$5,health=$9,terminated_at=$10,claimed=0,claim_token=''
+	WHERE id=$6 AND version=$7 AND claim_token=$8`, state, reason, b.instance.UID, next, time.Now().Unix()+delay, b.ID, b.Version, b.claimToken, string(health), ended)
 	if err != nil {
 		return err
 	}
@@ -420,8 +442,8 @@ func (m *Manager) Release(ctx context.Context, tenant, workspace, vol string) er
 	if vol == "" {
 		return ErrInvalid
 	}
-	res, err := m.db.ExecContext(ctx, `UPDATE workspaces SET owner='deleting'
-	WHERE tenant=$1 AND name=$2 AND volume=$3 AND owner IN ('','deleting')`, tenant, workspace, vol)
+	res, err := m.db.ExecContext(ctx, `UPDATE workspaces SET owner='deleting',retry_at=$4
+	WHERE tenant=$1 AND name=$2 AND volume=$3 AND owner IN ('','deleting')`, tenant, workspace, vol, time.Now().Unix()+30)
 	if err != nil {
 		return err
 	}

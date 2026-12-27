@@ -12,7 +12,7 @@ const serviceUnhealthy = "service_unhealthy"
 
 // A failed application probe does not stop the Runner managing existing jobs.
 func canManageRuns(state, reason string) bool {
-	return state == Ready || state == Unavailable && reason == serviceUnhealthy
+	return state == Ready || state == Paused || state == Unavailable && reason == serviceUnhealthy
 }
 
 // observe records the last complete sample in the existing, version-fenced
@@ -31,6 +31,9 @@ func (b *record) observe(h *Health) (state, reason string, delay int64) {
 		h.StartupMs = b.Health.StartupMs
 	}
 	b.Health = h
+	if b.State == Paused {
+		return Paused, "", 10
+	}
 	state, delay = Ready, 10
 	for i, svc := range h.Services {
 		if svc.Name != specs[i].Name {
