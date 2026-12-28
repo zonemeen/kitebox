@@ -35,9 +35,17 @@ jobs:
           KB_ROUNDS: 1
           KB_STREAMS: 2
           KB_UPLOAD_MIB: 8
+      - run: make eval-soak
+        env:
+          KB_ROUNDS: 12
+          KB_CONCURRENCY: 2
+          KB_STREAMS: 2
+          KB_COMMANDS: 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: kitebox-evaluation
-          path: dist/eval.json
+          path: |
+            dist/eval.json
+            dist/eval-soak.json
       - run: make test-release

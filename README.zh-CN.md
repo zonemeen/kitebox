@@ -24,7 +24,7 @@ export KITEBOX_TOKEN="$(cat "$HOME/.kitebox/token")"
 
 新安装会选择 GitHub Releases 最新正式版并校验 SHA-256，安装到 `~/.kitebox`，准备 Python 镜像并等待 `http://127.0.0.1:8090` 就绪。用脚本输出的 `kill` 命令停止服务。再次运行默认复用程序、配置和令牌。默认 Docker 配置适用于可信代码。
 
-**使用本仓库的 v1.0.1 功能**时，请参考[本地构建、升级和回退](docs/operations.md)。下方两个固定版本的 SDK 下载链接适合已发布的 v0.1.0 基础接口。
+**使用本仓库的 v1.1.0 功能**时，请参考[本地构建、升级和回退](docs/operations.md)。下方两个固定版本的 SDK 下载链接适合已发布的 v0.1.0 基础接口。
 
 <details>
 <summary>手动安装或从源码构建</summary>
@@ -268,7 +268,7 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 | 命令 | 覆盖范围 |
 |---|---|
 | `make build` | 本机控制服务与 Linux Runner。交叉编译时可设 `RUNNER_ARCH=amd64` 或 `arm64` |
-| `make release` | 在 `dist/v1.0.1/` 生成四个单机压缩包、两个 SDK 安装包和 SHA-256 校验清单。另需 uv、Node.js 22.13+ 和 pnpm 11.9.0 |
+| `make release` | 在 `dist/v1.1.0/` 生成四个单机压缩包、两个 SDK 安装包和 SHA-256 校验清单。另需 uv、Node.js 22.13+ 和 pnpm 11.9.0 |
 | `make test-release` | 在临时目录安装发行包，验证两套 SDK、校验失败、升级备份与配置保留。需要 sqlite3 |
 | `make test-compat` | 比对 v0.1.0 契约，演练 SQLite 升级、回退、旧 Runner 和旧 SDK |
 | `make test-postgres` | 临时 PostgreSQL 双连接池并发、幂等、回收与备份恢复 |
@@ -276,10 +276,11 @@ export KITEBOX_TOKEN="$(openssl rand -hex 32)"
 | `make test-sdk` | 从源码构建并启动临时控制服务，验证两套 SDK 的断线恢复、交互、配额、工作区和文件快照 |
 | `make test-egress` | 在临时隔离网桥上测试代理白名单及配置拒绝 |
 | `make eval` | 用真实 Docker 和临时控制服务跑 [Agent 工作流评测](docs/agent-sessions.md#agent-工作流评测)，生成 `dist/eval.json`，同环境同负载下对比六项指标 |
+| `make eval-soak` | 默认在同一控制进程上运行 6 小时，验证并发流、资源回收、内存和文件描述符。短跑用 `KB_ROUNDS=12 make eval-soak`，详见[长稳与并发评测](docs/agent-sessions.md#长稳与并发评测) |
 | `make bench` | 运行幂等基准和可调并发的 Docker 混合负载，见[验证方法](docs/agent-sessions.md#自动化验证) |
 | `./tests/sdk.sh` | 在已安装两个 SDK 的环境中，使用运行中的控制服务验证命令、文件、超时和回收 |
 | `make cluster` | 含 Kubernetes 适配器的 Linux 控制服务与 Runner |
-| `make test` | 静态检查、Go 竞态检测、SQLite、执行器、认证、集群资源与证书测试 |
+| `make test` | 静态检查、Go 竞态检测和评测逻辑单元测试。需要 Python 3.10+，仅使用标准库 |
 | `make test-docker` | 需要本地已存在示例镜像。真实容器执行、文件往返、重启接管、取消、工作区、应用恢复和离线到期回收 |
 | `make test-hosted` | 用真实 runsc 验证回环网络、资源限制、跨租户隔离、配额拒绝和释放 |
 | `make test-cluster` | 仅使用 Docker Desktop 的 `docker-desktop` 集群，创建临时命名空间和 PostgreSQL，验证双副本、服务恢复与双向 TLS，退出后清理 |

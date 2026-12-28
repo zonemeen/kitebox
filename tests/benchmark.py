@@ -9,6 +9,9 @@ from threading import Barrier, BoundedSemaphore, BrokenBarrierError, Lock
 
 from kitebox import Sandbox
 
+if not __debug__:
+    raise RuntimeError("Run with Python assertions enabled")
+
 concurrency = int(os.environ.get("KB_CONCURRENCY", "4"))
 rounds = int(os.environ.get("KB_ROUNDS", "3"))
 commands = int(os.environ.get("KB_COMMANDS", "10"))
@@ -23,6 +26,8 @@ workload = {"concurrency": concurrency, "streams_per_box": streams, "commands_pe
 samples = {}
 lock = Lock()
 transfers = BoundedSemaphore(8)
+# Match the server's control budget. Queueing counts towards first-output latency.
+controls = BoundedSemaphore(64)
 payload = bytes(upload_mib << 20)
 
 
@@ -39,6 +44,12 @@ def timed(name, fn):
 
 
 class MeasuredSandbox(Sandbox):
+    def _request(self, method, path="", data=None, **options):
+        if path.endswith("/events") or path.startswith("/files"):
+            return super()._request(method, path, data, **options)
+        with controls:
+            return super()._request(method, path, data, **options)
+
     def _post_once(self, path, data, key):
         if path:
             return super()._post_once(path, data, key)
@@ -49,10 +60,13 @@ class MeasuredSandbox(Sandbox):
 def footprint(phase):
     # Account for any Docker CLI helpers separately from the controller.
     pid = int(os.environ["KITEBOX_TEST_PID"])
-    rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss=,comm="], text=True)
+    rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss=,comm="], text=True, errors="replace")
     children = []
     for row in rows.splitlines():
-        child, parent, rss, name = row.split(maxsplit=3)
+        fields = row.split(maxsplit=3)
+        if len(fields) != 4 or not fields[0].isdigit():
+            continue
+        child, parent, rss, name = fields
         if int(child) == pid:
             sample(phase + "_controller_rss_mib", int(rss) / 1024)
         elif int(parent) == pid and os.path.basename(name) == "docker":
@@ -61,27 +75,48 @@ def footprint(phase):
     sample(phase + "_docker_rss_mib", sum(children) / 1024)
 
 
-def worker(ready, start, finished):
+def wait_all(tasks):
+    # A secondary barrier cancellation must not hide the original error.
+    errors = [exc for task in tasks if (exc := task.exception())]
+    if errors:
+        raise next((e for e in errors if not isinstance(e, BrokenBarrierError)), errors[0])
+
+
+def worker(ready, start, finished, hold_open):
     box = None
     try:
         box = timed("create_ready_ms", lambda: MeasuredSandbox.create("long", ttl_seconds=600))
+
         def memory():
             return int(box.run(["cat", "/sys/fs/cgroup/memory.current"]).stdout) / (1 << 20)
 
         def execute(index):
             start.wait(timeout=90)
-            for _ in range(index, commands, streams):
+            for i in range(index, commands, streams):
+                hold = hold_open and i == index
                 began = time.monotonic()
-                job = box.start(["sh", "-c", "printf ok"])
-                it = job.events()
-                event = next(it)
-                sample("first_stdout_ms", (time.monotonic() - began) * 1000)
-                assert event.data == b"ok" and list(it)[-1].result["exit_code"] == 0
+                try:
+                    if hold:
+                        job = box.start(["sh", "-c", "printf ok; cat"], interactive=True, timeout_seconds=120)
+                    else:
+                        job = box.start(["sh", "-c", "printf ok"])
+                    it = job.events(retries=0)
+                    event = next(it)
+                    sample("first_stdout_ms", (time.monotonic() - began) * 1000)
+                    assert event.stream == "stdout" and event.data == b"ok", event
+                    if hold:
+                        # All streams must have delivered data before any can finish.
+                        start.wait(timeout=90)
+                        job.write(eof=True)
+                    assert list(it)[-1].result["exit_code"] == 0
+                except BaseException:
+                    start.abort()
+                    raise
 
         sample("initial_cgroup_mib", memory())
         ready.wait(timeout=90)
         with ThreadPoolExecutor(streams) as pool:
-            list(pool.map(execute, range(streams)))
+            wait_all([pool.submit(execute, i) for i in range(streams)])
         with transfers, ThreadPoolExecutor(1) as upload:
             sleeper = box.start(["sleep", "30"], timeout_seconds=35)
             pending = upload.submit(timed, "upload_ms", lambda: box.write_file("sample", payload))
@@ -96,8 +131,6 @@ def worker(ready, start, finished):
             box.remove_file("sample")
         sample("final_cgroup_mib", memory())
         finished.wait(timeout=120)
-    except BrokenBarrierError:
-        raise
     except BaseException:
         for barrier in (ready, start, finished):
             barrier.abort()
@@ -113,18 +146,15 @@ def summary(values):
             **{f"p{p}": round(ordered[math.ceil(len(ordered)*p/100)-1], 2) for p in (50, 95, 99)}}
 
 
-def run(count=rounds):
+def run(count=rounds, *, hold_open=False):
     samples.clear()
     with ThreadPoolExecutor(concurrency) as workers:
         for _ in range(count):
             ready = Barrier(concurrency, action=lambda: footprint("idle"))
             start = Barrier(concurrency * streams)
             finished = Barrier(concurrency, action=lambda: footprint("loaded"))
-            tasks = [workers.submit(worker, ready, start, finished) for _ in range(concurrency)]
-            # Report the original failure, not a secondary barrier cancellation.
-            errors = [task.exception() for task in tasks if task.exception()]
-            if errors:
-                raise next((e for e in errors if not isinstance(e, BrokenBarrierError)), errors[0])
+            tasks = [workers.submit(worker, ready, start, finished, hold_open) for _ in range(concurrency)]
+            wait_all(tasks)
             footprint("closed")
     return {k: summary(v) for k, v in samples.items()}
 

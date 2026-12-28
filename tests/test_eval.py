@@ -1,8 +1,14 @@
 """Regression checks for the evaluation logic. No Docker or network required."""
+import os
 import unittest
+from concurrent.futures import Future
+from pathlib import Path
+from threading import BrokenBarrierError
+from unittest.mock import patch
 
 import benchmark
 import eval as evaluation
+import soak
 
 
 def sample():
@@ -43,3 +49,45 @@ class EvaluationTest(unittest.TestCase):
         with self.assertRaises(AssertionError), evaluation.check(report, "broken"):
             raise AssertionError("failed workload")
         self.assertEqual(report["checks"]["broken"]["status"], "failed")
+
+    def test_inventory_error_still_cleans_up(self):
+        report = {"remaining": {"containers": 0}}
+        with (patch.dict(os.environ), patch.object(evaluation, "environment", return_value={}),
+              patch.object(evaluation.subprocess, "check_output", return_value="test"),
+              patch.object(evaluation, "resources", side_effect=[OSError("docker ps"), {"volumes": 0}]),
+              patch.object(evaluation, "cleanup_failed") as cleanup):
+            with self.assertRaisesRegex(RuntimeError, "workload"), evaluation.session(report) as (_, env, _):
+                Path(env["KITEBOX_DB"]).touch()
+                raise RuntimeError("workload")
+            cleanup.assert_called_once()
+            self.assertEqual(report["remaining"], {"volumes": 0})
+
+    def test_barrier_does_not_mask_failure(self):
+        stopped, failed = Future(), Future()
+        stopped.set_exception(BrokenBarrierError())
+        failed.set_exception(ValueError("rejected"))
+        with self.assertRaisesRegex(ValueError, "rejected"):
+            benchmark.wait_all([stopped, failed])
+
+    def test_warmup_and_spikes_do_not_signal_leaks(self):
+        stats = {}
+        for value in [200, 180, 10, 11, 12, 10, 11, 10, 11, 99, 12]:
+            soak.record(stats, value)
+        self.assertNotIn("growth", stats)
+        soak.record(stats, 10)
+        self.assertEqual(stats["growth"], 0)
+        self.assertEqual(stats["peak"], 200)
+        self.assertEqual(len(stats["recent"]), 5)
+
+    def test_leak_detection(self):
+        def workload(*args, **kwargs):
+            return {key: {"samples": 1, "p95": 0} for key in (
+                "closed_docker_processes", "closed_controller_rss_mib", "close_ms", "first_stdout_ms",
+                "upload_ms", "create_ready_ms", "renew_ms", "cancel_ms")}
+
+        env = dict(KB_ROUNDS="12", KITEBOX_DB="", KITEBOX_TEST_PID="")
+        with (patch.object(benchmark, "run", workload), patch.object(benchmark, "rounds", 12),
+              patch.object(soak, "save_report"), patch.object(soak, "resources", return_value={}),
+              patch.object(soak, "descriptors", side_effect=[11] * 7 + [20] * 5)):
+            with self.assertRaisesRegex(AssertionError, "9 additional file descriptors"):
+                soak.run(dict(workload={}, metrics={}, warnings=[]), env, None)

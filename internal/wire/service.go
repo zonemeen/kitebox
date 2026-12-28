@@ -3,7 +3,7 @@ package wire
 import "strconv"
 
 // Version identifies the controller and Runner build, independent of HTTP /v1.
-const Version = "1.0.1"
+const Version = "1.1.0"
 
 // Launch is immutable for one instance. Only the verification key enters the sandbox.
 type Launch struct {

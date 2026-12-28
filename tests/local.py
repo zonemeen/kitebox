@@ -3,11 +3,12 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -65,6 +66,32 @@ def controller(path, env, binary=None, *, stderr=None):
         finally:
             server.terminate()
             server.wait(timeout=15)
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True, timeout=30).strip()
+
+
+def save_report(output, report):
+    # Readers can inspect a long run without seeing partially written JSON.
+    with tempfile.NamedTemporaryFile(mode="w", dir=output.parent, delete=False) as stream:
+        json.dump(report, stream, indent=2)
+        stream.write("\n")
+    Path(stream.name).replace(output)
+
+
+def resources(db):
+    # Only count resources belonging to this run. Other controllers can share Docker.
+    with closing(sqlite3.connect(db)) as conn:
+        live = conn.execute("SELECT count(*) FROM boxes WHERE state <> 'Terminated'").fetchone()[0]
+        workspaces = conn.execute("SELECT count(*) FROM workspaces").fetchone()[0]
+        names = docker("ps", "-a", "--filter", "name=kitebox-", "--format", "{{.Names}}").splitlines()
+        volumes = docker("volume", "ls", "--filter", "name=kitebox-", "-q").splitlines()
+        containers = sum(1 for name in names if conn.execute("SELECT 1 FROM boxes WHERE id=?",
+                         (name.removeprefix("kitebox-"),)).fetchone())
+        disks = sum(1 for name in volumes if conn.execute("SELECT 1 FROM boxes WHERE volume=?",
+                    (name.removeprefix("kitebox-"),)).fetchone())
+    return dict(active_boxes=live, workspaces=workspaces, containers=containers, volumes=disks)
 
 
 def main():
