@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: KiteBox
-  version: 1.1.0
+  version: 1.1.1
   description: 由认证身份确定租户。时间戳为 Unix 秒，文件路径相对工作区。
 security:
   - bearer: []

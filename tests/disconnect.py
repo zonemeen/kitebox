@@ -2,6 +2,7 @@
 import os
 import subprocess
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 
@@ -82,23 +83,29 @@ try {
 """], check=True, env=dict(os.environ, KITEBOX_URL=url))
 
 
-def exercise(*clients):
-    with ThreadingHTTPServer(("127.0.0.1", 0), Disconnect) as proxy:
-        url = f"http://127.0.0.1:{proxy.server_port}"
-        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+@contextmanager
+def proxy():
+    with ThreadingHTTPServer(("127.0.0.1", 0), Disconnect) as server:
+        server.url = f"http://127.0.0.1:{server.server_port}"
+        server.creates, server.keys, server.cursors = [], [], []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for client in clients:
-                creates, keys, cursors = [], [], []
-                proxy.creates, proxy.keys, proxy.cursors = creates, keys, cursors
-                client(url)
-                assert len(creates) == 2 and creates[0] == creates[1], creates
-                assert len(keys) == 5 and keys[0] == keys[1] != keys[2] == keys[3] == keys[4], keys
-                assert cursors == ["0", "1", "0"], cursors
-                print(f"Verified {client.__name__} truncated create, lost starts, key recovery and SSE resume")
+            yield server
         finally:
-            proxy.shutdown()
+            server.shutdown()
             thread.join()
+
+
+def exercise(*clients):
+    for client in clients:
+        with proxy() as server:
+            client(server.url)
+            creates, keys, cursors = server.creates, server.keys, server.cursors
+            assert len(creates) == 2 and creates[0] == creates[1], creates
+            assert len(keys) == 5 and keys[0] == keys[1] != keys[2] == keys[3] == keys[4], keys
+            assert cursors == ["0", "1", "0"], cursors
+            print(f"Verified {client.__name__} truncated create, lost starts, key recovery and SSE resume")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-.PHONY: build runner cluster release test test-docker test-hosted test-cluster test-isolation test-sdk test-egress test-postgres test-faults test-compat test-release bench eval eval-soak
+.PHONY: build runner cluster release test test-docker test-hosted test-cluster test-isolation test-sdk test-egress test-postgres test-faults test-compat test-release bench eval eval-soak eval-agent
 
 GOFLAGS_BUILD = -trimpath -ldflags="-s -w"
 # Actions exports RUNNER_ARCH=X64 or ARM64. Go expects amd64 or arm64.
@@ -68,6 +68,9 @@ eval: build
 
 eval-soak: build
 	KITEBOX_BIN="$(BIN)" PYTHONPATH=sdk/python python3 tests/eval.py --soak
+
+eval-agent: build
+	KITEBOX_BIN="$(BIN)" PYTHONPATH=sdk/python python3 tests/agent_eval.py
 
 test-hosted: build
 	KITEBOX_BIN="$(BIN)" PYTHONPATH=sdk/python python3 tests/hosted.py

@@ -26,7 +26,7 @@ export KITEBOX_TOKEN="$(cat "$HOME/.kitebox/token")"
 
 A fresh install verifies the latest stable GitHub release against its SHA-256 manifest, installs it in `~/.kitebox`, prepares the Python image, and waits for `http://127.0.0.1:8090` to become ready. Stop the controller with the printed `kill` command. Running the script again reuses your binaries, configuration and token. Use the default Docker setup for trusted code.
 
-For **v1.1.0 from this checkout**, run `make release`, then `KITEBOX_RELEASE_DIR="$PWD/dist/v1.1.0" ./install.sh` and install the matching SDK from that directory. The pinned SDK downloads below cover the published v0.1.0 basics. See the [upgrade and recovery guide in Chinese](docs/operations.md).
+For **v1.1.1 from this checkout**, run `make release`, then `KITEBOX_RELEASE_DIR="$PWD/dist/v1.1.1" ./install.sh` and install the matching SDK from that directory. The pinned SDK downloads below cover the published v0.1.0 basics. See the [upgrade and recovery guide in Chinese](docs/operations.md).
 
 <details>
 <summary>Manual installation or source build</summary>
@@ -280,7 +280,7 @@ The database stores sandbox records, execution states, idempotency digests, and 
 | Command | What it does |
 |---|---|
 | `make build` | Builds the controller for the host and the Runner for Linux. Set `RUNNER_ARCH=amd64` or `RUNNER_ARCH=arm64` to cross-compile the Runner. |
-| `make release` | Builds four single-host archives, both SDK packages, and SHA-256 checksums in `dist/v1.1.0/`. Also requires uv, Node.js 22.13+, and pnpm 11.9.0. |
+| `make release` | Builds four single-host archives, both SDK packages, and SHA-256 checksums in `dist/v1.1.1/`. Also requires uv, Node.js 22.13+, and pnpm 11.9.0. |
 | `make test-release` | Installs packaged clients in a temporary home, rejects a damaged archive and checks upgrade backups. Requires sqlite3. |
 | `make test-compat` | Checks the v0.1.0 contract, SQLite upgrade and rollback, a live old Runner and both older SDKs. Requires the v0.1.0 tag. |
 | `make test-postgres` | Checks concurrent admission, renewals, retention and backup restoration in disposable PostgreSQL. |
@@ -289,6 +289,7 @@ The database stores sandbox records, execution states, idempotency digests, and 
 | `make test-egress` | Verifies the allowlist proxy and bridge restrictions using a local test destination. |
 | `make eval` | Runs deterministic Agent workflows with a private controller and Docker. Saves `dist/eval.json` and compares six metrics with the first successful run on matching hardware and load. See [evaluation details](docs/agent-sessions.md#agent-工作流评测). |
 | `make eval-soak` | Repeats the workload on one controller for six hours. Checks simultaneous streams, cleanup, RSS and open file descriptors. Use `KB_ROUNDS=12 make eval-soak` for a short run. See `dist/eval-soak.json` for progress and results. |
+| `make eval-agent` | Optional [real-model evaluation](docs/agent-sessions.md#真实模型评测) using Codex CLI signed in with ChatGPT. Runs six projects three times with `gpt-6.2-sol` at `high` effort. Consumes Codex quota. Runs manually, outside CI. See `dist/eval-agent.json`. |
 | `make bench` | Measures creation, first output, cancellation, renewal, transfers, cleanup and memory. Tune `KB_CONCURRENCY`, `KB_ROUNDS`, `KB_COMMANDS`, `KB_STREAMS` per sandbox and `KB_UPLOAD_MIB`. |
 | `./tests/sdk.sh` | Tests commands, files, timeouts, and cleanup with both SDKs installed and a running controller. |
 | `make cluster` | Builds the Linux controller with the Kubernetes adapter and the Linux Runner. |

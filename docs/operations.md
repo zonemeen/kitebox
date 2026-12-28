@@ -1,4 +1,4 @@
-# v1.1.0 升级、回退和验收
+# v1.1.1 升级、回退和验收
 
 这里的版本号指当前源码和本地构建产物。远端可下载的版本以 [GitHub Releases](https://github.com/zonemeen/kitebox/releases) 为准。`make release` 只生成本地文件。
 
@@ -11,7 +11,7 @@
 
 ```sh
 make release
-dist="$PWD/dist/v1.1.0"
+dist="$PWD/dist/v1.1.1"
 (cd "$dist" && shasum -a 256 -c SHA256SUMS)
 KITEBOX_RELEASE_DIR="$dist" ./install.sh
 export KITEBOX_TOKEN="$(cat "$HOME/.kitebox/token")"
@@ -20,7 +20,7 @@ curl -fsS http://127.0.0.1:8090/readyz
 curl -fsS -H "Authorization: Bearer $KITEBOX_TOKEN" http://127.0.0.1:8090/v1/workspaces
 ```
 
-3. 在应用环境中安装需要的客户端，例如 `uv pip install "$dist/kitebox-1.1.0-py3-none-any.whl"` 或 `pnpm add "$dist/kitebox-sdk-1.1.0.tgz"`。用测试租户创建、执行、读写、取消并确认回收，核对旧任务状态和工作区，再开放写入。首次启动会自动迁移数据库。历史和工作区的自动清理默认均关闭。
+3. 在应用环境中安装需要的客户端，例如 `uv pip install "$dist/kitebox-1.1.1-py3-none-any.whl"` 或 `pnpm add "$dist/kitebox-sdk-1.1.1.tgz"`。用测试租户创建、执行、读写、取消并确认回收，核对旧任务状态和工作区，再开放写入。首次启动会自动迁移数据库。历史和工作区的自动清理默认均关闭。
 4. 后续直接运行 `./install.sh` 会使用已安装的程序。指定本地目录或已发布标签 `KITEBOX_VERSION=vX.Y.Z` 才会主动替换。只从可信来源取得压缩包和摘要。SHA-256 可检测文件损坏，不能独立证明发布者身份。
 
 **回退窗口**在重新开放写入前。停掉新控制服务，保留当前目录作为故障现场，在干净目录中从同一个备份恢复 `bin/`、`kitebox.json`、`state.db`，保留原令牌和运行路径。不要混用新库的 `-wal`、`-shm` 文件。检查 `sqlite3 state.db 'PRAGMA integrity_check'` 返回 `ok`，再启动旧版。已经接受新写入、续租或删除后，先核对真实容器和工作区，避免旧库丢失新任务或重新授予写入权。此时优先前向修复。
@@ -44,6 +44,26 @@ pg_restore --exit-on-error -d "service=kitebox_restore" kitebox.dump
 - 遇到 `unknown` 先核对任务副作用。遇到 `gap` 从工作区取完整文件。缩短保留期前先导出审计并备份空闲卷。工作区删除需核对原始 `workspace_id`，收到 412 后停止重试。
 
 ## 验收记录
+
+### v1.1.1 真实模型评测
+
+2026-12-28 在 Apple M5、ARM64 macOS、Docker Desktop 29.7.2 和 Python 3.14.2 上运行 [`make eval-agent`](agent-sessions.md#真实模型评测)。Codex CLI 0.173.0 使用 ChatGPT 登录，模型为 `gpt-6.2-sol`，推理强度为 `high`。每次使用新的会话和沙箱，六个合成场景各运行三次，共耗时 10 分 34 秒。
+
+| 场景 | 通过 | 工具调用次数 | 任务耗时中位数 |
+|---|---:|---:|---:|
+| 代码生成 | 3/3 | 15 | 25.48 s |
+| Bug 修复 | 3/3 | 16 | 27.89 s |
+| 多文件重构 | 3/3 | 24 | 28.55 s |
+| 测试驱动开发 | 3/3 | 19 | 40.02 s |
+| 长任务 | 3/3 | 15 | 67.39 s |
+| 异常恢复 | 3/3 | 11 | 20.95 s |
+
+- 18 次任务全部通过，沙箱故障 0 次。每次结束后均未发现残留的活跃沙箱、工作区、容器或卷。
+- 三次长任务的工作进程各运行约 40 秒。评测端通过 SDK 自动续租，每次执行期间均成功续租 10 次，8 个批次的累计值全部正确。
+- 三次恢复都丢弃了首次提交响应并切断首次事件流。每次均以相同幂等键提交两次，模型从原执行的游标 1 续读，订单只写入一次。
+- 100 次工具调用耗时 P50 为 4.45 ms，P95 为 143.25 ms，P99 为 40.09 s。P99 包含刻意设置的长任务等待。读文件和写文件 P95 分别为 5.12 ms 和 5.64 ms。任务总耗时另含模型等待、独立验收与沙箱创建回收。
+
+这次小样本验证了指定模型通过受限工具操作 KiteBox 的六条工作流。结果不能推算任意代码仓库的任务成功率或生产服务可用性。
 
 ### v1.0.1 和 v1.1.0 工作流评测
 
